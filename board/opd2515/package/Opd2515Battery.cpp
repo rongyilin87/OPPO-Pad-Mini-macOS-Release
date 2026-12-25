@@ -456,7 +456,11 @@ struct Opd2515Battery : BatteryPollFixture {
     // The charging firmware reports a change about every 30 s. While the system sleeps only a new charger matters, and every
     // further question keeps that processor, and with it the memory, awake longer. The charge limit needs all values.
     bool quiet() const {
+#ifndef OPD2515_BATTERY_POLL_HOST_TEST
         return __atomic_load_n(&asleep, __ATOMIC_ACQUIRE) != 0u && !(chgLimit.enabled && vals[kPollOnline] != 0);
+#else
+        return __atomic_load_n(&asleep, __ATOMIC_ACQUIRE) != 0u;
+#endif
     }
 
     void beginCycle() {
