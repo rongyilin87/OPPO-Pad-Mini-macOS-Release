@@ -1701,7 +1701,8 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
         }
     }
 
-    uint8_t tmp[256];
+    static uint8_t tmp[256];
+    static uint8_t madvCmd[OPD_BT_CHIP_Q_PKT_MAX];
     for (;;) {
         if (gNvmDumpReq) {
             gNvmDumpReq = false;
@@ -1792,7 +1793,6 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
             bool hostTxPaused = false;
             bool poppedInternal = false;
             if (deferHostCmd && !opd_bt_txguard_should_skip_tx(&gTxGuard)) {
-                uint8_t madvCmd[OPD_BT_CHIP_Q_PKT_MAX];
                 uint32_t madvLen = 0u;
                 if (opd_bt_pop_chip_cmd(&gEngine, now, madvCmd, &madvLen)) {
                     if (gIbs.on) {
@@ -1867,7 +1867,6 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
                 }
                 opd_bt_engine_tick(&gEngine, now, rx_push_cb, NULL);
                 if (!poppedInternal) {
-                    uint8_t madvCmd[OPD_BT_CHIP_Q_PKT_MAX];
                     uint32_t madvLen = 0u;
                     if (opd_bt_pop_chip_cmd(&gEngine, now, madvCmd, &madvLen)) {
                         if (gIbs.on) {
