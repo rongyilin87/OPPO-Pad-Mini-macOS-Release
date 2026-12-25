@@ -7,6 +7,8 @@
 // battery percentage, charging status, voltage, current, temperature, and adapter details.
 //
 // Build rule: compiled with __mod_init_func stripped; static init runs via preModLoad/postModLoad.
+#include "Opd2515UsbProto.h"
+
 #ifndef OPD2515_BATTERY_POLL_HOST_TEST
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
@@ -22,6 +24,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include <kern/clock.h>
 #include <mach/kmod.h>
+#include <sys/errno.h>
 #include <string.h>
 
 #include "Opd2515Rproc.h"
@@ -35,10 +38,17 @@ extern "C" {
 #include <pexpert/pexpert.h>
 void sm8845_usbcon_printf(const char *fmt, ...);
 void sm8845_usbcon_register_reset_hook(void (*fn)(void));
+int opd2515_buttons_is_screen_off(void);
 void opd2515_battery_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515Battery.cpp");
 }
 
 extern kmod_info_t g_kernel_kmod_info;
+
+static uint32_t gBatterySleepPollMs = 0u;
+
+extern "C" uint32_t opd2515_battery_get_sleep_poll_ms(void) {
+    return __atomic_load_n(&gBatterySleepPollMs, __ATOMIC_ACQUIRE);
+}
 #endif
 
 namespace {
@@ -56,7 +66,7 @@ constexpr uint32_t kRingSlots       = 16u;
 constexpr uint32_t kMaxMsg          = OPD2515_GLINK_MAX_MSG;
 constexpr uint32_t kReqTimeoutMs    = 1500u;
 constexpr uint32_t kMaxSendRetries  = 8u;
-constexpr uint32_t kRefreshMs       = 5000u;
+constexpr uint32_t kRefreshMs       = opd2515_usb::kBatteryRefreshMs;
 #ifndef OPD2515_BATTERY_POLL_HOST_TEST
 constexpr uint32_t kMaxGlinkOwners  = 4u;
 
@@ -75,6 +85,7 @@ struct PollSnapshot {
     uint32_t lastSendOp, lastSendProp;
     uint64_t lastProgressMs, lastFinishMs;
     uint32_t refreshFire, reqArm, reqFire, rxMismatch, recoverStall, chanDownCnt, chanUpCnt;
+    uint32_t rxNotif, notifThrottled, lastNotifCode;
 };
 static PollSnapshot gPollSnapshot = {};
 static uint32_t timerAddErr = 0, rxDrop = 0;
@@ -220,12 +231,14 @@ struct Opd2515Battery : BatteryPollFixture {
     // Poll state
     bool inFlight = false;
     bool retryPending = false;
+    bool onBattery = false, pollWakePending = false;
     uint32_t retryCount = 0;
     uint64_t reqStartMs = 0;
     uint32_t cursor = kPollCount;
     int32_t vals[kPollCount];
     volatile uint32_t asleep = 0, onlineSeq = 0;
     uint32_t validMask = 0;
+    uint32_t freshMask = 0;
 
     // Diagnostic scan state (`rproc bat scan`)
     bool scanning = false;
@@ -238,6 +251,8 @@ struct Opd2515Battery : BatteryPollFixture {
     uint32_t reqArm = 0, reqFire = 0, refreshFire = 0, rxMismatch = 0, recoverStall = 0;
     uint32_t chanUpCnt = 0, chanDownCnt = 0;
     uint64_t lastProgressMs = 0, lastFinishMs = 0;
+    uint64_t lastRoutineNotifMs = 0;
+    uint32_t notifThrottled = 0, lastNotifCode = 0;
 
 #ifndef OPD2515_BATTERY_POLL_HOST_TEST
     void publishPollSnapshot() const {
@@ -245,7 +260,8 @@ struct Opd2515Battery : BatteryPollFixture {
         gPollSnapshot = {wasUp, cycles, cursor, inFlight, retryPending, scanning,
                          rxOk, rxErr, timeouts, sendErr, sendDrop, lastSendRc, lastSendOp,
                          lastSendProp, lastProgressMs, lastFinishMs, refreshFire, reqArm,
-                         reqFire, rxMismatch, recoverStall, chanDownCnt, chanUpCnt};
+                         reqFire, rxMismatch, recoverStall, chanDownCnt, chanUpCnt,
+                         rxNotif, notifThrottled, lastNotifCode};
         glinkOwnerUnlock();
     }
 
@@ -297,14 +313,68 @@ struct Opd2515Battery : BatteryPollFixture {
         }
     }
 
+    uint32_t refreshPeriod() const {
+        const uint32_t ms = opd2515_battery_get_sleep_poll_ms();
+        return opd2515_usb::effectiveBatteryRefreshMs(ms, !onBattery,
+            ms > kRefreshMs && opd2515_buttons_is_screen_off(),
+            __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) != 0u);
+    }
+
+    // Keep the original watchdog cadence until a completed sample confirms
+    // that it is safe to sleep. A lost request timer must still recover.
+    void armFastRefresh() {
+        const bool suspended = __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) != 0u;
+        refreshTimer->setTimeoutMS(suspended ? opd2515_usb::kBatterySuspRefreshMs : kRefreshMs);
+    }
+
+    // Workloop only. An event can arrive after STATUS or ONLINE was sampled.
+    // Coalesce a follow-up without interrupting an outstanding GET or retry.
+    void wakePoll() {
+        if (!wasUp) return;
+        armFastRefresh();
+        if (!scanning && cursor < kPollCount) pollWakePending = true;
+        beginCycle();
+    }
+
+    void finishRefresh(bool unplugged) {
+        onBattery = unplugged;
+        if (pollWakePending) {
+            pollWakePending = false;
+            wakePoll();
+        } else if (opd2515_battery_get_sleep_poll_ms() > kRefreshMs) {
+            // At the default setting onRefresh owns the original cadence.
+            refreshTimer->setTimeoutMS(refreshPeriod());
+        }
+    }
+
+    void handleNotification(const uint8_t *msg, uint32_t len) {
+        ++rxNotif;
+        lastNotifCode = len >= 16u ? le32(msg + 12) : 0u;
+        if (len >= 16u) opd2515_usb_on_battmgr_notif(lastNotifCode);
+        if (!opd2515_usb::routineBatteryNotification(lastNotifCode)) {
+            if (opd2515_battery_get_sleep_poll_ms() > kRefreshMs) wakePoll();
+            else beginCycle();
+            return;
+        }
+        const uint32_t period = refreshPeriod();
+        if (period > kRefreshMs) {
+            const uint64_t now = nowMs();
+            if (opd2515_usb::batteryNotificationInWindow(period, now, lastFinishMs, lastRoutineNotifMs)) {
+                ++notifThrottled;
+                return;
+            }
+            lastRoutineNotifMs = now;
+        }
+        beginCycle();
+    }
+
     static void onRefresh(OSObject *owner, IOTimerEventSource *) {
         if (auto *self = OSDynamicCast(Opd2515Battery, owner)) {
             self->refreshFire++;
+            self->armFastRefresh();
             if (self->scanning) self->recoverOverdueRequest();
             else if (!self->quiet()) self->beginCycle();
             self->publishPollSnapshot();
-            const uint32_t period = __atomic_load_n(&self->chgSuspActive, __ATOMIC_ACQUIRE) ? 2000u : kRefreshMs;
-            self->refreshTimer->setTimeoutMS(period);
         }
     }
 
@@ -322,7 +392,7 @@ struct Opd2515Battery : BatteryPollFixture {
         const uint32_t active = (val == 0 && rc == 0) ? 1u : 0u;
         __atomic_store_n(&chgSuspActive, active, __ATOMIC_RELEASE);
         if (val != 0 && suspTimer) suspTimer->cancelTimeout();
-        if (refreshTimer) refreshTimer->setTimeoutMS(active ? 2000u : kRefreshMs);
+        if (refreshTimer) armFastRefresh();
         sm8845_usbcon_printf("\r\n[bat] INPUT_SUSPEND %s (op=0x300 prop=5 val=%d reason=%s) send_rc=%d\r\n",
                              (val == 0) ? "ON" : "OFF", val, reason, rc);
     }
@@ -388,6 +458,9 @@ struct Opd2515Battery : BatteryPollFixture {
             scanProp++;
         } else if (++cursor == kPollCount) {
             retryPending = false;
+#ifndef OPD2515_BATTERY_POLL_HOST_TEST
+            finishRefresh(false);
+#endif
             return; // leave the cached sample untouched until the next cycle
         }
         reqTimer->setTimeoutMS(200u); // advance asynchronously even on a full queue
@@ -408,6 +481,8 @@ struct Opd2515Battery : BatteryPollFixture {
     void resetPoll() {
         reqTimer->cancelTimeout();
         inFlight = retryPending = scanning = false;
+        onBattery = pollWakePending = false;
+        lastRoutineNotifMs = 0;
         cursor = kPollCount;
         retryCount = 0;
         reqStartMs = 0;
@@ -470,6 +545,7 @@ struct Opd2515Battery : BatteryPollFixture {
             return;
         }
         cursor = quiet() ? kPollOnline : 0u;
+        freshMask = 0;
         pumpNext();
     }
 
@@ -563,8 +639,9 @@ struct Opd2515Battery : BatteryPollFixture {
     void processInbox() {
         pumpFastChgReqs();
         processPollRequests();
-        if (__atomic_exchange_n(&refreshReq, 0u, __ATOMIC_ACQ_REL)) {
-            if (wasUp && !scanning && !inFlight) beginCycle();
+        if (const uint32_t req = __atomic_exchange_n(&refreshReq, 0u, __ATOMIC_ACQ_REL)) {
+            if ((req & kWakePoll) || opd2515_battery_get_sleep_poll_ms() > kRefreshMs) wakePoll();
+            else if (wasUp && !scanning && !inFlight) beginCycle();
         }
         if (__atomic_exchange_n(&probeSuspReq, 0u, __ATOMIC_ACQ_REL)) {
             if (wasUp) {
@@ -658,12 +735,14 @@ struct Opd2515Battery : BatteryPollFixture {
             }
             glinkOwnerUnlock();
             if (match.onRx) match.onRx(match.ctx, msg, len);
+            uint32_t cci = 0;
+            if (opd2515_battery_get_sleep_poll_ms() > kRefreshMs &&
+                opd2515_usb::parseUcsiNotify(msg, len, &cci) && opd2515_usb::cciConnectorChange(cci))
+                wakePoll();
             return;
         }
         if (op == kOpNotification) {
-            __atomic_add_fetch(&rxNotif, 1u, __ATOMIC_RELEASE);
-            if (len >= 16u) opd2515_usb_on_battmgr_notif(le32(msg + 12));
-            beginCycle();
+            handleNotification(msg, len);
             return;
         }
         if (type != kTypeRequest || op == kOpNotifyReq) return;
@@ -745,6 +824,7 @@ struct Opd2515Battery : BatteryPollFixture {
             rxOk++;
             vals[cursor] = val;
             validMask |= (1u << cursor);
+            freshMask |= (1u << cursor);
         } else {
             rxErr++;
             validMask &= ~(1u << cursor);
@@ -890,6 +970,10 @@ struct Opd2515Battery : BatteryPollFixture {
             opd2515_fastchg::buildSoccpPropGetPkt(pkt, 67u);
             (void)opd2515_glink_send(chan, pkt, sizeof(pkt));
         }
+        // Dropped GETs retain cached values for charge-limit policy. Only
+        // fresh STATUS and USB ONLINE replies can authorize a longer timer.
+        constexpr uint32_t powerMask = (1u << 0) | (1u << 10);
+        finishRefresh((freshMask & powerMask) == powerMask && !ext && !charging && !ownBus);
     }
 
 public:
@@ -991,10 +1075,12 @@ public:
     }
     void systemSleep(bool on) {
         __atomic_store_n(&asleep, on ? 1u : 0u, __ATOMIC_RELEASE);
-        if (!on) requestRefresh();
+        if (!on) requestRefresh(true);
     }
-    void requestRefresh() {
-        __atomic_store_n(&refreshReq, 1u, __ATOMIC_RELEASE);
+    // A concurrent ordinary refresh must not erase a request to cancel a slow timer.
+    static constexpr uint32_t kWakePoll = 2u;
+    void requestRefresh(bool wake = false) {
+        __atomic_fetch_or(&refreshReq, wake ? kWakePoll : 1u, __ATOMIC_RELEASE);
         if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
     }
 
@@ -1216,12 +1302,14 @@ extern "C" void opd2515_battery_start_live(void) {
         }
         gClassRegistered = true;
     }
-    gBattery = new Opd2515Battery;
-    if (!gBattery || !gBattery->startBattery()) {
+    auto *battery = new Opd2515Battery;
+    if (!battery || !battery->startBattery()) {
         sm8845_usbcon_printf("[bat] Opd2515Battery start failed\r\n");
-        OSSafeReleaseNULL(gBattery);
+        OSSafeReleaseNULL(battery);
         return;
     }
+    // The sysctl and panel wake path can run before the inbox is ready.
+    __atomic_store_n(&gBattery, battery, __ATOMIC_RELEASE);
     if (!gResetHookRegistered) {
         sm8845_usbcon_register_reset_hook(batteryResetHook);
         gResetHookRegistered = true;
@@ -1270,7 +1358,20 @@ extern "C" void opd2515_battery_system_sleep(int on) {
 }
 
 extern "C" void opd2515_battery_refresh_now(void) {
-    if (gBattery) gBattery->requestRefresh();
+    if (auto *battery = __atomic_load_n(&gBattery, __ATOMIC_ACQUIRE)) battery->requestRefresh();
+}
+
+extern "C" int opd2515_battery_set_sleep_poll_ms(uint32_t ms) {
+    if (ms != opd2515_usb::clampSleepPollMs(ms)) return EINVAL;
+    const uint32_t old = __atomic_exchange_n(&gBatterySleepPollMs, ms, __ATOMIC_ACQ_REL);
+    if (ms != old && (old > kRefreshMs || ms > kRefreshMs)) {
+        if (auto *battery = __atomic_load_n(&gBattery, __ATOMIC_ACQUIRE)) battery->requestRefresh(true);
+    }
+    return 0;
+}
+
+extern "C" void opd2515_battery_wake_if_slow(void) {
+    if (opd2515_battery_get_sleep_poll_ms() > kRefreshMs) opd2515_battery_refresh_now();
 }
 
 extern "C" void opd2515_battery_probe_susp_ro(void) {
@@ -1423,16 +1524,19 @@ extern "C" void opd2515_battery_format_diag(char *buf, uint32_t bufSize) {
     const uint64_t now = nowMs();
     // No matching reply / finished cycle yet is distinct from a fresh one.
     const auto age = [now](uint64_t when) { return when ? static_cast<long long>(now - when) : -1LL; };
-    snprintf(buf, bufSize,
+    const int n = snprintf(buf, bufSize,
              "up=%u cyc=%u cur=%u/%u infl=%u retry=%u scan=%u ok=%u err=%u to=%u "
              "sendErr=%u sendDrop=%u lastRc=%d lastOp=0x%x lastProp=%u ageMs=%lld finAgeMs=%lld "
-             "rFire=%u reqFire=%u rxDrop=%u mis=%u recov=%u down=%u upC=%u tErr=%u "
-             "txQ=%u/24 txQMax=%u txFull=%u reqArm=%u",
+             "rFire=%u reqFire=%u rxDrop=%u mis=%u recov=%u down=%u upC=%u tErr=%u",
              s.up, s.cycles, s.cursor, kPollCount, s.inFlight, s.retryPending, s.scanning,
              s.rxOk, s.rxErr, s.timeouts, s.sendErr, s.sendDrop, s.lastSendRc, s.lastSendOp,
              s.lastSendProp, age(s.lastProgressMs), age(s.lastFinishMs), s.refreshFire, s.reqFire,
              __atomic_load_n(&rxDrop, __ATOMIC_RELAXED), s.rxMismatch, s.recoverStall,
-             s.chanDownCnt, s.chanUpCnt, __atomic_load_n(&timerAddErr, __ATOMIC_RELAXED),
-             depth, peak, full, s.reqArm);
+             s.chanDownCnt, s.chanUpCnt, __atomic_load_n(&timerAddErr, __ATOMIC_RELAXED));
+    if (n > 0 && static_cast<uint32_t>(n) < bufSize) {
+        snprintf(buf + n, bufSize - static_cast<uint32_t>(n),
+                 " txQ=%u/24 txQMax=%u txFull=%u reqArm=%u notif=%u throt=%u lastNotif=0x%x",
+                 depth, peak, full, s.reqArm, s.rxNotif, s.notifThrottled, s.lastNotifCode);
+    }
 }
 #endif // OPD2515_BATTERY_POLL_HOST_TEST
