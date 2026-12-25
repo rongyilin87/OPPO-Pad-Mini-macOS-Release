@@ -802,6 +802,10 @@ void reportRingFault(OpdRingKind kind, uint32_t index, RingSource src,
     __atomic_store_n(&gRingFault, true, __ATOMIC_RELEASE);
 }
 
+void reportRingFault() {
+    __atomic_store_n(&gRingFault, true, __ATOMIC_RELEASE);
+}
+
 uint32_t destinationHead(const SrngRing &r) {
     if (ringFaulted()) return r.tp;
     wifiCleanInvDcache(r.hwPtrVa, 64u);
