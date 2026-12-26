@@ -505,6 +505,7 @@ struct Session {
     int8_t encEntropyMode = -1;      // -1 = default (CABAC), 0 = CAVLC, 1 = CABAC
     bool encProfileSet = false;
     bool encRealTime = false;
+    bool encAllowTemporal = true;
     bool encAllowReordering = false;
     bool encAllowOpenGop = false;
     bool encPrioritizeSpeed = false;
@@ -2156,6 +2157,10 @@ void applyEncoderProfileLevel(Session *s) {
 
 void applyEncoderGop(Session *s) {
     if (!s || !s->open) return;
+    if (!s->encAllowTemporal) {
+        (void)setEncControl(s, CidGopSize, 0);
+        return;
+    }
     uint32_t interval = s->encGopFrames;
     if (s->encGopDurationMs) {
         const uint64_t fps = s->encFps ? s->encFps : 30u;
@@ -2245,6 +2250,12 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
             if (!strcmp(val, "CAVLC")) s->encEntropyMode = 0;
             else if (!strcmp(val, "CABAC")) s->encEntropyMode = 1;
             applyEncoderProfileLevel(s);
+        }
+    } else if (!strcmp(key, "AllowTemporalCompression")) {
+        bool b = true;
+        if (bp.readBool(valIdx, b)) {
+            s->encAllowTemporal = b;
+            applyEncoderGop(s);
         }
     } else if (!strcmp(key, "AllowFrameReordering")) {
         bool b = false;
@@ -2869,9 +2880,12 @@ void encoderList(Client *c, const Header &h) {
     Plist *p = new Plist();
     uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(4096));
     if (p && buffer) {
+        // VideoProcessing's low-latency rate-control probe (VCPRateControlSessionCreate) and
+        // VideoToolbox's VTVPParavirtualized{H264,HEVC}VideoEncoder_CreateInstance match ONLY
+        // paravirtualized:com.apple.videotoolbox.videoencoder.ave.{avc,hevc}.
         static const struct { uint32_t type; const char *name, *id, *description; } codecs[2] = {
-            {cc("avc1"), "H.264", "com.unixnu.videoencoder.iris.avc", "UniXNU Video Encoder - AVC (iris)"},
-            {cc("hvc1"), "HEVC", "com.unixnu.videoencoder.iris.hevc", "UniXNU Video Encoder - HEVC (iris)"},
+            {cc("avc1"), "H.264", "com.apple.videotoolbox.videoencoder.ave.avc", "UniXNU Video Encoder - AVC (iris)"},
+            {cc("hvc1"), "HEVC", "com.apple.videotoolbox.videoencoder.ave.hevc", "UniXNU Video Encoder - HEVC (iris)"},
         };
         const bool encOk = encoderOffered() && encoderDevice() != ~0u;
         int entries[2] = {};
@@ -3714,6 +3728,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
                 else if (!strcmp(name, "ExpectedFrameRate")) top = p->integer(s ? s->encFps : 30u);
                 else if (!strcmp(name, "MaxKeyFrameInterval")) top = p->integer(s ? s->encGopFrames : 0u);
                 else if (!strcmp(name, "MaxKeyFrameIntervalDuration")) top = p->integer(s ? s->encGopDurationMs / 1000u : 0u);
+                else if (!strcmp(name, "AllowTemporalCompression")) top = p->boolean(s ? s->encAllowTemporal : true);
                 else if (!strcmp(name, "AllowFrameReordering")) top = p->boolean(s ? s->encAllowReordering : false);
                 else if (!strcmp(name, "AllowOpenGOP")) top = p->boolean(s ? s->encAllowOpenGop : false);
                 else if (!strcmp(name, "PrioritizeEncodingSpeedOverQuality")) top = p->boolean(s ? s->encPrioritizeSpeed : false);

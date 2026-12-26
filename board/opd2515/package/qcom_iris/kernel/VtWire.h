@@ -595,8 +595,8 @@ __attribute__((noinline)) inline int buildEncoderSupportedProperties(Plist &p, b
     const int profVals[3] = {vEnum, vReadWrite, profList};
     const int profDict = p.dict(profKeys, profVals, 3);
 
-    int names[26];
-    int values[26];
+    int names[28];
+    int values[28];
     uint32_t n = 0;
     auto add = [&](const char *name, int desc) {
         names[n] = p.string(name);
@@ -612,6 +612,7 @@ __attribute__((noinline)) inline int buildEncoderSupportedProperties(Plist &p, b
     add("ExpectedFrameRate", rwNum);
     add("MaxKeyFrameInterval", rwNum);
     add("MaxKeyFrameIntervalDuration", rwNum);
+    add("AllowTemporalCompression", rwBool);
     add("AllowFrameReordering", rwBool);
     add("AllowOpenGOP", rwBool);
     add("RealTime", rwBool);

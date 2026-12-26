@@ -29,6 +29,7 @@
 // when the board has a media decoder or encoder: without it VideoToolbox keeps its own codecs. Each process asks once
 // (VTParavirtualizationIsRunningInGuest is a dispatch_once), so only processes started after the write use the channel.
 #include <IOKit/IOService.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOSharedDataQueue.h>
@@ -367,6 +368,18 @@ static int publish(void) {
     if (!driver || !resources || !driver->init() || !driver->attach(resources)) {
         OSSafeReleaseNULL(driver);
         return -1;
+    }
+    // VideoProcessing.framework & VCPRealtimeEncoder.bundle check IODeviceTree:/arm-io's
+    // "compatible" prefix ("arm-io,vmapple", 14 bytes) alongside the virtualizable_interface
+    // feature flag to route low-latency RTVC encoders to VTVPParavirtualized{H264,HEVC}.
+    // Publish exact "arm-io,vmapple" (distinct from AppleVirtualPlatform.kext's "arm-io,vmapple1")
+    // only if /arm-io has no compatible property yet, before exposing the VT paravirt service.
+    if (IORegistryEntry *armIo = IORegistryEntry::fromPath("/arm-io", gIODTPlane)) {
+        if (!armIo->getProperty("compatible")) {
+            static const char kCompat[] = "arm-io,vmapple";
+            armIo->setProperty("compatible", const_cast<char *>(kCompat), sizeof(kCompat));
+        }
+        armIo->release();
     }
     if (!driver->start(resources)) {
         driver->detach(resources);

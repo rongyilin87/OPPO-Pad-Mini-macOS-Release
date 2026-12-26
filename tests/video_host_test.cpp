@@ -296,6 +296,7 @@ static void testVtWireBplistAndEncoderProps() {
             assert(bp.init(supParam.value, supParam.size));
 
             bool sawProfile = false, sawVbv = false, sawPrimaries = false, sawEntropy = false, sawHw = false;
+            bool sawTemporal = false;
             bool sawTargetProfile = false;
             const char *wantProfile = hevc ? "HEVC_Main_AutoLevel" : "H264_High_AutoLevel";
             assert(bp.forEachDict(bp.top, [&](const char *k, uint64_t vi) {
@@ -303,6 +304,21 @@ static void testVtWireBplistAndEncoderProps() {
                 else if (!strcmp(k, "VBVMaxBitRate")) sawVbv = true;
                 else if (!strcmp(k, "ColorPrimaries")) sawPrimaries = true;
                 else if (!strcmp(k, "H264EntropyMode")) sawEntropy = true;
+                else if (!strcmp(k, "AllowTemporalCompression")) {
+                    bool sawBool = false, sawRw = false;
+                    assert(bp.forEachDict(vi, [&](const char *tk, uint64_t tvi) {
+                        char sval[32] = "";
+                        if (!strcmp(tk, "PropertyType")) {
+                            assert(bp.readString(tvi, sval, sizeof sval) && !strcmp(sval, "Boolean"));
+                            sawBool = true;
+                        } else if (!strcmp(tk, "ReadWriteStatus")) {
+                            assert(bp.readString(tvi, sval, sizeof sval) && !strcmp(sval, "ReadWrite"));
+                            sawRw = true;
+                        }
+                    }));
+                    assert(sawBool && sawRw);
+                    sawTemporal = true;
+                }
                 else if (!strcmp(k, "ProfileLevel")) {
                     sawProfile = true;
                     bool sawEnum = false, sawRw = false, sawList = false;
@@ -332,7 +348,7 @@ static void testVtWireBplistAndEncoderProps() {
                     assert(sawEnum && sawRw && sawList);
                 }
             }));
-            assert(sawHw && sawProfile && sawVbv && sawPrimaries && sawTargetProfile);
+            assert(sawHw && sawProfile && sawVbv && sawPrimaries && sawTemporal && sawTargetProfile);
             assert(sawEntropy == !hevc);
         };
         verifyEsup(false);
