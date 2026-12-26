@@ -1691,8 +1691,18 @@ void workerMain(void *argument, wait_result_t) {
             IOLockUnlock(s->lock);
         }
     }
+    const bool lateFinish = s->finishWanted;
+    Header lateH;
+    lateH.type = cc("dfin");
+    memcpy(lateH.uuid, s->uuid, 16);
+    lateH.request = s->finishRequest;
+    s->finishWanted = s->draining = false;
     s->workerRunning = false;
     IOLockUnlock(s->lock);
+    if (lateFinish) {
+        dropOutstanding(s);
+        replyStatus(s->client, lateH, 0);
+    }
     IOLockWakeup(s->lock, &s->workerRunning, false);
     thread_terminate(current_thread());
 }
@@ -2322,8 +2332,15 @@ void encoderWorkerMain(void *argument, wait_result_t) {
             failed(89, 0);
         }
     }
+    const bool lateFinish = s->finishWanted;
+    Header lateH;
+    lateH.type = cc("ecfr");
+    memcpy(lateH.uuid, s->uuid, 16);
+    lateH.request = s->finishRequest;
+    s->finishWanted = s->draining = false;
     s->workerRunning = false;
     IOLockUnlock(s->lock);
+    if (lateFinish) replyStatus(s->client, lateH, 0);
     IOLockWakeup(s->lock, &s->workerRunning, false);
     thread_terminate(current_thread());
 }
@@ -3455,13 +3472,25 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         break;
     }
     case cc("ecfr"):
-        if (s && s->workerRunning) {
+        if (s) {
+            bool running = false;
+            bool hadPrev = false;
+            Header prevH = h;
             IOLockLock(s->lock);
-            s->finishWanted = true;
-            s->finishRequest = h.request;
-            clock_interval_to_deadline(2000, kMillisecondScale, &s->finishDeadline);
+            running = s->workerRunning;
+            if (running) {
+                if (s->finishWanted) {
+                    hadPrev = true;
+                    prevH.request = s->finishRequest;
+                }
+                s->finishWanted = true;
+                s->finishRequest = h.request;
+                clock_interval_to_deadline(2000, kMillisecondScale, &s->finishDeadline);
+            }
             IOLockUnlock(s->lock);
-            IOLockWakeup(s->lock, &s->events, false);
+            if (hadPrev) replyStatus(c, prevH, 0);
+            if (running) IOLockWakeup(s->lock, &s->events, false);
+            else replyStatus(c, h, 0);
         } else {
             replyStatus(c, h, 0);
         }
@@ -3558,14 +3587,30 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         break;
     }
     case cc("dfin"):
-        if (s && s->workerRunning) {
+        if (s) {
+            bool running = false;
+            bool hadPrev = false;
+            Header prevH = h;
             IOLockLock(s->lock);
-            s->finishWanted = true;
-            s->finishRequest = h.request;
-            clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
-            s->pendingAtDeadline = s->pendingFrames;
+            running = s->workerRunning;
+            if (running) {
+                if (s->finishWanted) {
+                    hadPrev = true;
+                    prevH.request = s->finishRequest;
+                }
+                s->finishWanted = true;
+                s->finishRequest = h.request;
+                clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
+                s->pendingAtDeadline = s->pendingFrames;
+            }
             IOLockUnlock(s->lock);
-            IOLockWakeup(s->lock, &s->events, false);
+            if (hadPrev) replyStatus(c, prevH, 0);
+            if (running) {
+                IOLockWakeup(s->lock, &s->events, false);
+            } else {
+                dropOutstanding(s);
+                replyStatus(c, h, 0);
+            }
         } else {
             replyStatus(c, h, 0);
         }
