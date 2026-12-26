@@ -2575,6 +2575,7 @@ void teardown(Session *s) {
         const Session::Input &input = s->inputs[s->inputTail++ % MaxInputs];
         IOFree(input.bytes, input.capacity);
     }
+    if (s->outstandingCount) dropOutstanding(s);
     s->pendingFrames = 0;
     s->outstandingCount = 0;
     s->lastShownUs = INT64_MIN;
