@@ -1215,7 +1215,7 @@ static int opd2515_vt_diag_sysctl(struct sysctl_oid *, void *, int, struct sysct
         off += vt_host_dump_active(buf + off, kBufSz - off);
     }
     const uint32_t tc = vt_host_trace_count;
-    const uint32_t start = tc > 16 ? tc - 16 : 0;
+    const uint32_t start = tc > 28 ? tc - 28 : 0;
     for (uint32_t i = start; i < tc && off + 16 < kBufSz; ++i) {
         n = snprintf(buf + off, kBufSz - off, "trace[%u]: %s\n", i, vt_host_trace[i % 64]);
         if (n > 0) off += (static_cast<size_t>(n) < kBufSz - off) ? static_cast<size_t>(n) : (kBufSz - off - 1);

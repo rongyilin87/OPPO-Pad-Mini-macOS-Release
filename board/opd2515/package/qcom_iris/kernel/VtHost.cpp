@@ -328,7 +328,7 @@ bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserC
     } else {
         failed(41, status);
     }
-    trace("lookup %u: %#x planes %u base %#llx size %#llx", id, status, view.planes, view.base, view.size);
+    if (!good) trace("lookup %u: %#x planes %u base %#llx size %#llx", id, status, view.planes, view.base, view.size);
     IOFree(result, LockResultBytes);
     return good;
 }
@@ -1689,7 +1689,6 @@ void workerMain(void *argument, wait_result_t) {
                 IOLockLock(s->lock);
             }
             s->pendingFrames = 0;
-            s->idleClosed = true;
             s->resync = true;
             s->evict = false;
             s->evictDrainUntil = 0;
@@ -1701,10 +1700,12 @@ void workerMain(void *argument, wait_result_t) {
             h.request = s->finishRequest;
             s->finishWanted = s->draining = false;
             IOLockUnlock(s->lock);
+            releaseAsync(s, 0, true);
             if (finish) replyStatus(s->client, h, 0);
             if (evicted) logEnd(s, "let go");
             closeDevice(s);
             IOLockLock(s->lock);
+            s->idleClosed = true;
             break;
         }
         if (s->stopping) break;
@@ -3694,6 +3695,11 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         w.s32(cc(",err"), replyErr);
         w.u32(cc(",inf"), (!replyErr && !sync) ? 1 : 0);
         const bool sent = sendToGuest(c, w, buffer);
+        if (replyErr) {
+            int64_t frame = 0;
+            paramS64(m, n, cc(",frm"), frame);
+            trace("vt %u dfrm err=%d frm=%lld sync=%u sent=%u", s ? s->v4l2 : 0u, replyErr, frame, sync ? 1u : 0u, sent ? 1u : 0u);
+        }
         if (droppedInline && s) {
             int64_t frame = 0;
             paramS64(m, n, cc(",frm"), frame);
