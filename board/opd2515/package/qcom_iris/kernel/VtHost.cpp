@@ -485,13 +485,17 @@ struct Session {
         SurfaceView view;
         bool fed;
         bool forceKeyFrame;
+        DpbFrameOpts dpbOpts;
     } frames[64];
     unsigned frameHead = 0, frameTail = 0;
     // The stream's parameter sets (Annex B NAL units, without start codes) and whether the guest has the description made of them.
     uint8_t sps[256] = {}, pps[256] = {}, vps[256] = {};
     uint32_t spsSize = 0, ppsSize = 0, vpsSize = 0;
     bool describedToGuest = false;
-    uint32_t encFrameNum = 0, encFrameNumFromIdr = 0;
+    uint32_t encFrameNum = 0, encFrameNumFromIdr = 0, encLongTermFromIdr = 0;
+    DpbRef encDpb[MaxDpbRefs];
+    DpbRef encEmitPrior[MaxDpbRefs];
+    uint32_t encDpbCount = 0;
     // Encoder properties set via eset/emul (kept across startEncoder; applied at start and dynamically).
     uint32_t encBitrate = 0;         // bits/s (AverageBitRate / ConstantBitRate; 0 = Iris default)
     uint32_t encPeakBitrate = 0;     // bits/s (VBVMaxBitRate; 0 = unset)
@@ -1950,19 +1954,30 @@ __attribute__((noinline)) bool describeToGuest(Session *s) {
     return sent;
 }
 
-// Eemt: one coded frame (length-prefixed NAL units), or a frame dropped (data null).
-__attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint32_t size, bool key, int32_t error) {
-    const uint32_t capacity = size + 6144;
+// Eemt: one coded frame (length-prefixed NAL units), or a frame dropped (data/f null).
+__attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame *f, int64_t frameId, const uint8_t uuid[16],
+                                           const uint8_t *data, uint32_t size, bool key, int32_t error) {
+    DpbRef curDpb = {};
+    uint32_t priorCount = 0;
+    if (data && f) {
+        const uint32_t frameNum = s->encFrameNum++;
+        if (key || f->dpbOpts.isIdr || frameNum == 0) s->encFrameNumFromIdr = 0;
+        else ++s->encFrameNumFromIdr;
+        priorCount = updateEncoderDpb(s->encDpb, s->encDpbCount, s->encLongTermFromIdr, f->dpbOpts, key,
+                                      frameNum, s->encFrameNumFromIdr, int64_t(be64(f->pts)), int32_t(be32(f->pts + 8)),
+                                      curDpb, s->encEmitPrior);
+    }
+    const uint32_t capacity = size + 4096u + (priorCount + 1u) * 2048u;
     uint8_t *sbuf = static_cast<uint8_t *>(IOMalloc(capacity));
     uint8_t *message = static_cast<uint8_t *>(IOMalloc(MaxGuestMessage));
     if (!sbuf || !message) { if (sbuf) IOFree(sbuf, capacity); if (message) IOFree(message, MaxGuestMessage); return; }
     uint32_t sbufSize = 0;
-    if (data) {
+    if (data && f) {
         AtomOut a(sbuf, capacity);
         const uint32_t top = a.begin(cc("sbuf"));
         uint8_t pts[24], duration[24], timing[72] = {};
-        cmTimeLittle(f.pts, pts);
-        cmTimeLittle(f.duration, duration);
+        cmTimeLittle(f->pts, pts);
+        cmTimeLittle(f->duration, duration);
         a.leaf(cc("opts"), pts, 24);
         memcpy(timing, duration, 24);
         memcpy(timing + 24, pts, 24);   // decode time: invalid (no reordering)
@@ -2008,12 +2023,8 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
         stringKey(a, "DependsOnOthers");
         plistLeaf(a, cc("bulv"), 'b', nullptr, key ? 0 : 1);
         a.end(depends);
-        const uint32_t frameNum = s->encFrameNum++;
-        if (key || frameNum == 0) s->encFrameNumFromIdr = 0;
-        else ++s->encFrameNumFromIdr;
-        appendDecodedPictureBuffer(a, frameNum, s->encFrameNumFromIdr,
-                                   int64_t(be64(f.pts)), int32_t(be32(f.pts + 8)),
-                                   s->width, s->height);
+        appendDecodedPictureBuffer(a, curDpb, s->encEmitPrior, priorCount,
+                                   s->encLongTermFromIdr, s->width, s->height);
         a.end(attachments);
         a.end(array);
         a.end(sary);
@@ -2032,10 +2043,10 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
         const bool last = sent + chunk == sbufSize;
         w.header(cc("Eemt"), last ? FlagHostRequest : 0x10, s->uuid, last ? request : 0);
         if (first) {
-            w.s64(cc(",frm"), f.frame);
+            w.s64(cc(",frm"), frameId);
             w.s32(cc(",err"), error);
             w.u32(cc(",efl"), error ? 3 : 1);   // kVTEncodeInfo_Asynchronous, | FrameDropped
-            w.uuid(cc(",uui"), f.uuid);
+            w.uuid(cc(",uui"), uuid);
         }
         if (chunk) {
             uint8_t prefix[16];
@@ -2345,7 +2356,7 @@ __attribute__((noinline)) void handleCoded(Session *s, unsigned index, uint32_t 
     if (picture && !f) failed(86, int32_t(frame));
     if (f) {
         if (!s->describedToGuest) s->describedToGuest = describeToGuest(s);
-        emitEncoded(s, *f, avcc, avccSize, key, 0);
+        emitEncoded(s, f, f->frame, f->uuid, avcc, avccSize, key, 0);
         retireFrame(s, f);
     }
     IOFree(avcc, bytesused + 64);
@@ -2358,7 +2369,7 @@ int encoderCommand(Session *s, uint32_t command) {
 
 // ecfr's answer, once every frame given is handed over: a codec that keeps frames back is drained; at the deadline the frames
 // still out are handed over dropped. The lock held.
-void answerEncodeFinish(Session *s) {
+__attribute__((noinline)) void answerEncodeFinish(Session *s) {
     if (!s->finishWanted) return;
     bool fedAll = true;
     for (unsigned i = s->frameTail; i != s->frameHead; ++i) if (!s->frames[i % 64].fed) fedAll = false;
@@ -2373,11 +2384,14 @@ void answerEncodeFinish(Session *s) {
     }
     if (pending && mach_absolute_time() < s->finishDeadline) return;
     while (s->frameTail != s->frameHead) {
-        Session::Frame f = s->frames[s->frameTail % 64];
+        const Session::Frame &slot = s->frames[s->frameTail % 64];
         ++s->frameTail;
-        if (f.frame == INT64_MIN) continue;
+        if (slot.frame == INT64_MIN) continue;
+        const int64_t frameId = slot.frame;
+        uint8_t uuid[16];
+        memcpy(uuid, slot.uuid, 16);
         IOLockUnlock(s->lock);
-        emitEncoded(s, f, nullptr, 0, false, -12911);
+        emitEncoded(s, nullptr, frameId, uuid, nullptr, 0, false, -12911);
         IOLockLock(s->lock);
     }
     Header h;
@@ -2483,6 +2497,8 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     s->describedToGuest = false;
     s->encFrameNum = 0;
     s->encFrameNumFromIdr = 0;
+    s->encLongTermFromIdr = 0;
+    s->encDpbCount = 0;
     s->frameHead = s->frameTail = 0;
     s->device = encoderDevice();
     if (s->device == ~0u) return -12908;
@@ -2558,18 +2574,7 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     Param pts, duration, uuid, fpr;
     if (!s->outputStreaming || !surfaceCount || !paramS64(m, n, cc(",frm"), frame) || !param(m, n, cc(",pts"), pts) || pts.size < 24 ||
         !param(m, n, cc(",uui"), uuid) || uuid.size < 16) return -12902;
-    bool forceKeyFrame = false;
-    if (param(m, n, cc(",fpr"), fpr)) {
-        BplistView bp;
-        if (bp.init(fpr.value, fpr.size)) {
-            bp.forEachDict(bp.top, [&](const char *key, uint64_t valIdx) {
-                if (!strcmp(key, "EncoderForceKeyframe") || !strcmp(key, "ForceKeyFrame")) {
-                    bool b = false;
-                    if (bp.readBool(valIdx, b) && b) forceKeyFrame = true;
-                }
-            });
-        }
-    }
+    const bool hasFpr = param(m, n, cc(",fpr"), fpr);
     SurfaceView view;
     bool surface = false;
     IOLockLock(s->surfaceLock);
@@ -2593,7 +2598,13 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     else memset(f.duration, 0, 24);
     f.view = view;
     f.fed = false;
-    f.forceKeyFrame = forceKeyFrame;
+    memset(&f.dpbOpts, 0, sizeof f.dpbOpts);
+    f.dpbOpts.replaceLtrFrame = -1;
+    if (hasFpr) {
+        BplistView bp;
+        if (bp.init(fpr.value, fpr.size)) parseEncodeFrameOptions(bp, bp.top, f.dpbOpts);
+    }
+    f.forceKeyFrame = f.dpbOpts.forceKeyFrame;
     IOLockUnlock(s->lock);
     IOLockWakeup(s->lock, &s->events, false);
     vt_host_frames_in = vt_host_frames_in + 1;

@@ -369,13 +369,98 @@ static void testVtWireBplistAndEncoderProps() {
             assert(bp.readInt64(bp.top, got) && got == want);
         }
 
-        // appendDecodedPictureBuffer inside an sary->aray->dict sample-attachments container
-        uint8_t buf[4096] = {};
+        // VCPRealtimeEncoder DPB tracking: parseEncodeFrameOptions + updateEncoderDpb + appendDecodedPictureBuffer
+        DpbRef tracked[MaxDpbRefs] = {};
+        DpbRef prior[MaxDpbRefs] = {};
+        uint32_t trackedCount = 0, ltFromIdr = 0;
+
+        // Frame 0: IDR with UserFrameType=3 + MarkCurrentFrameAsLTR=true (no SetDPB)
+        {
+            Plist fp;
+            const int fk[2] = {fp.string("UserFrameType"), fp.string("MarkCurrentFrameAsLTR")};
+            const int fv[2] = {fp.integer(3), fp.boolean(true)};
+            const int ftop = fp.dict(fk, fv, 2);
+            uint8_t fpBuf[512] = {};
+            const uint32_t fpLen = fp.write(ftop, fpBuf, sizeof fpBuf);
+            assert(fpLen > 0);
+            BplistView bp;
+            assert(bp.init(fpBuf, fpLen));
+            DpbFrameOpts opts = {};
+            parseEncodeFrameOptions(bp, bp.top, opts);
+            assert(opts.forceKeyFrame && opts.isIdr && opts.markAsLtr && !opts.nonRef && !opts.hasSetDpb);
+
+            DpbRef cur = {};
+            const uint32_t pc = updateEncoderDpb(tracked, trackedCount, ltFromIdr, opts, true,
+                                                 0u, 0u, 1000LL, 90000, cur, prior);
+            assert(pc == 0u && trackedCount == 1u && ltFromIdr == 1u);
+            assert(cur.frameNumber == 0u && cur.referenceType == 2u);
+            assert(tracked[0].frameNumber == 0u && tracked[0].referenceType == 2u);
+        }
+
+        // Frame 1: P-frame referencing LTR frame 0 via SetDPB, MarkCurrentFrameAsLTR=false -> ReferenceType=1 (short_term)
+        DpbRef cur1 = {};
+        uint32_t pc1 = 0;
+        {
+            Plist fp;
+            const int rk[5] = {fp.string("FrameNumber"), fp.string("FrameNumberFromIDR"), fp.string("ReferenceType"),
+                               fp.string("PresentationTimestamp"), fp.string("PTSTimescale")};
+            const int rv[5] = {fp.integer(0), fp.integer(0), fp.integer(2), fp.integer(1000), fp.integer(90000)};
+            const int ref0 = fp.dict(rk, rv, 5);
+            const int arr = fp.array(&ref0, 1);
+            const int sk[1] = {fp.string("DPBReferenceFrames")};
+            const int sv[1] = {arr};
+            const int setDpb = fp.dict(sk, sv, 1);
+            const int fk[2] = {fp.string("UserFrameType"), fp.string("SetDPB")};
+            const int fv[2] = {fp.integer(1), setDpb};
+            const int ftop = fp.dict(fk, fv, 2);
+            uint8_t fpBuf[1024] = {};
+            const uint32_t fpLen = fp.write(ftop, fpBuf, sizeof fpBuf);
+            assert(fpLen > 0);
+            BplistView bp;
+            assert(bp.init(fpBuf, fpLen));
+            DpbFrameOpts opts = {};
+            parseEncodeFrameOptions(bp, bp.top, opts);
+            assert(!opts.forceKeyFrame && !opts.isIdr && !opts.markAsLtr && opts.hasSetDpb && opts.setDpbCount == 1u);
+            assert(opts.setDpbRefs[0].frameNumber == 0u && opts.setDpbRefs[0].referenceType == 2u);
+
+            pc1 = updateEncoderDpb(tracked, trackedCount, ltFromIdr, opts, false,
+                                   1u, 1u, 4000LL, 90000, cur1, prior);
+            assert(pc1 == 1u && trackedCount == 2u && ltFromIdr == 1u);
+            assert(cur1.frameNumber == 1u && cur1.referenceType == 1u);
+            assert(prior[0].frameNumber == 0u && prior[0].referenceType == 2u);
+        }
+
+        // Frame 2: LTR replacement (FrameNumForLTRToReplace=0) evicts frame 0, keeps frame 1, adds frame 2 as LTR
+        {
+            Plist fp;
+            const int fk[3] = {fp.string("UserFrameType"), fp.string("MarkCurrentFrameAsLTR"), fp.string("FrameNumForLTRToReplace")};
+            const int fv[3] = {fp.integer(1), fp.boolean(true), fp.integer(0)};
+            const int ftop = fp.dict(fk, fv, 3);
+            uint8_t fpBuf[512] = {};
+            const uint32_t fpLen = fp.write(ftop, fpBuf, sizeof fpBuf);
+            assert(fpLen > 0);
+            BplistView bp;
+            assert(bp.init(fpBuf, fpLen));
+            DpbFrameOpts opts = {};
+            parseEncodeFrameOptions(bp, bp.top, opts);
+            assert(opts.markAsLtr && opts.replaceLtrFrame == 0);
+
+            DpbRef cur2 = {};
+            DpbRef prior2[MaxDpbRefs] = {};
+            const uint32_t pc2 = updateEncoderDpb(tracked, trackedCount, ltFromIdr, opts, false,
+                                                  2u, 2u, 7000LL, 90000, cur2, prior2);
+            assert(pc2 == 1u && prior2[0].frameNumber == 1u && prior2[0].referenceType == 1u);
+            assert(cur2.frameNumber == 2u && cur2.referenceType == 2u);
+            assert(trackedCount == 2u && ltFromIdr == 2u);
+        }
+
+        // appendDecodedPictureBuffer inside an sary->aray->dict sample-attachments container (cur1 + prior[0])
+        uint8_t buf[8192] = {};
         AtomOut a(buf, sizeof buf);
         const uint32_t attDict = a.begin(cc("dict"));
-        appendDecodedPictureBuffer(a, 7u, 3u, 123456789LL, 90000, 682u, 1024u);
+        appendDecodedPictureBuffer(a, cur1, prior, pc1, 1u, 1024u, 682u);
         a.end(attDict);
-        assert(a.ok() && a.size() > 256u && a.size() < 3200u);
+        assert(a.ok() && a.size() > 512u && a.size() < 6000u);
 
         auto readStrKey = [](const Atom &atom, char *out, size_t cap) -> bool {
             if (atom.type != cc("strk")) return false;
@@ -418,44 +503,48 @@ static void testVtWireBplistAndEncoderProps() {
             int topFields = 0;
             walkDict(v, [&](const char *dk, const Atom &dv) {
                 int64_t iv = -999;
-                if (!strcmp(dk, "FrameNumberFromIDR")) { assert(readIntVal(dv, iv) && iv == 3); topFields |= 1; }
-                else if (!strcmp(dk, "LongTermFrameNumberFromIDR")) { assert(readIntVal(dv, iv) && iv == 0); topFields |= 2; }
-                else if (!strcmp(dk, "HowManyShortTermFromIDR")) { assert(readIntVal(dv, iv) && iv == 3); topFields |= 4; }
-                else if (!strcmp(dk, "NumberOfReferenceFrames")) { assert(readIntVal(dv, iv) && iv == 0); topFields |= 8; }
+                if (!strcmp(dk, "FrameNumberFromIDR")) { assert(readIntVal(dv, iv) && iv == 1); topFields |= 1; }
+                else if (!strcmp(dk, "LongTermFrameNumberFromIDR")) { assert(readIntVal(dv, iv) && iv == 1); topFields |= 2; }
+                else if (!strcmp(dk, "HowManyShortTermFromIDR")) { assert(readIntVal(dv, iv) && iv == 1); topFields |= 4; }
+                else if (!strcmp(dk, "NumberOfReferenceFrames")) { assert(readIntVal(dv, iv) && iv == 1); topFields |= 8; }
                 else if (!strcmp(dk, "DPBReferenceFrames")) {
                     assert(dv.type == cc("aray"));
                     const uint8_t *ap = dv.body, *aend = dv.body + dv.size;
-                    Atom elem0;
-                    assert(next(ap, aend, elem0) && ap == aend);
-                    int refFields = 0;
-                    walkDict(elem0, [&](const char *rk, const Atom &rv) {
-                        int64_t riv = -999;
-                        if (!strcmp(rk, "FrameNumber")) { assert(readIntVal(rv, riv) && riv == 7); refFields |= 1; }
-                        else if (!strcmp(rk, "FrameNumberFromIDR")) { assert(readIntVal(rv, riv) && riv == 3); refFields |= 2; }
-                        else if (!strcmp(rk, "ReferenceType")) { assert(readIntVal(rv, riv) && riv == 0); refFields |= 4; }
-                        else if (!strcmp(rk, "PresentationTimestamp")) { assert(readIntVal(rv, riv) && riv == 123456789LL); refFields |= 8; }
-                        else if (!strcmp(rk, "PTSTimescale")) { assert(readIntVal(rv, riv) && riv == 90000); refFields |= 16; }
-                        else if (!strcmp(rk, "SWRCMetaData")) {
-                            bool sawAck = false;
-                            walkDict(rv, [&](const char *sk, const Atom &sv) {
-                                int64_t svv = -1;
-                                assert(!strcmp(sk, "Acknowledged") && readIntVal(sv, svv) && svv == 0);
-                                sawAck = true;
-                            });
-                            assert(sawAck);
-                            refFields |= 32;
-                        } else if (!strcmp(rk, "OriginalBuffer") || !strcmp(rk, "RVRABuffer")) {
-                            int dims = 0;
-                            walkDict(rv, [&](const char *bk, const Atom &bv) {
-                                int64_t bvv = -1;
-                                if (!strcmp(bk, "Width")) { assert(readIntVal(bv, bvv) && bvv == 682); dims |= 1; }
-                                else if (!strcmp(bk, "Height")) { assert(readIntVal(bv, bvv) && bvv == 1024); dims |= 2; }
-                            });
-                            assert(dims == 3);
-                            refFields |= (!strcmp(rk, "OriginalBuffer") ? 64 : 128);
-                        }
-                    });
-                    assert(refFields == 255);
+                    Atom elem0, elem1;
+                    assert(next(ap, aend, elem0) && next(ap, aend, elem1) && ap == aend);
+                    auto verifyElem = [&](const Atom &elem, int64_t wantFn, int64_t wantIdr, int64_t wantRt, int64_t wantPts) {
+                        int refFields = 0;
+                        walkDict(elem, [&](const char *rk, const Atom &rv) {
+                            int64_t riv = -999;
+                            if (!strcmp(rk, "FrameNumber")) { assert(readIntVal(rv, riv) && riv == wantFn); refFields |= 1; }
+                            else if (!strcmp(rk, "FrameNumberFromIDR")) { assert(readIntVal(rv, riv) && riv == wantIdr); refFields |= 2; }
+                            else if (!strcmp(rk, "ReferenceType")) { assert(readIntVal(rv, riv) && riv == wantRt); refFields |= 4; }
+                            else if (!strcmp(rk, "PresentationTimestamp")) { assert(readIntVal(rv, riv) && riv == wantPts); refFields |= 8; }
+                            else if (!strcmp(rk, "PTSTimescale")) { assert(readIntVal(rv, riv) && riv == 90000); refFields |= 16; }
+                            else if (!strcmp(rk, "SWRCMetaData")) {
+                                bool sawAck = false;
+                                walkDict(rv, [&](const char *sk, const Atom &sv) {
+                                    int64_t svv = -1;
+                                    assert(!strcmp(sk, "Acknowledged") && readIntVal(sv, svv) && svv == 0);
+                                    sawAck = true;
+                                });
+                                assert(sawAck);
+                                refFields |= 32;
+                            } else if (!strcmp(rk, "OriginalBuffer") || !strcmp(rk, "RVRABuffer")) {
+                                int dims = 0;
+                                walkDict(rv, [&](const char *bk, const Atom &bv) {
+                                    int64_t bvv = -1;
+                                    if (!strcmp(bk, "Width")) { assert(readIntVal(bv, bvv) && bvv == 1024); dims |= 1; }
+                                    else if (!strcmp(bk, "Height")) { assert(readIntVal(bv, bvv) && bvv == 682); dims |= 2; }
+                                });
+                                assert(dims == 3);
+                                refFields |= (!strcmp(rk, "OriginalBuffer") ? 64 : 128);
+                            }
+                        });
+                        assert(refFields == 255);
+                    };
+                    verifyElem(elem0, 1, 1, 1, 4000LL);
+                    verifyElem(elem1, 0, 0, 2, 1000LL);
                     topFields |= 16;
                 }
             });

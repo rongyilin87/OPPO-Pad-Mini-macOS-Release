@@ -305,6 +305,20 @@ struct BplistView {
         }
         return true;
     }
+
+    template <typename Fn>
+    bool forEachArray(uint64_t idx, Fn &&fn) const {
+        uint64_t off = 0, count = 0, at = 0;
+        if (!objectOffset(idx, off) || (p[off] & 0xf0u) != 0xa0u) return false;
+        if (!readCount(off, count, at)) return false;
+        if (count > 256 || count * refSize > bodyEnd - at) return false;
+        for (uint64_t i = 0; i < count; ++i) {
+            uint64_t vref = 0;
+            if (!readBe(at + i * refSize, refSize, vref)) return false;
+            fn(vref);
+        }
+        return true;
+    }
 };
 
 // A binary property list, built bottom up: leaves first, then the arrays and dictionaries that hold them, the last object made
@@ -701,32 +715,142 @@ __attribute__((noinline)) inline void atomKeyInt(AtomOut &a, const char *key, in
     a.end(kv);
 }
 
-// Appends the kVTSampleAttachment_GetDPB ("DecodedPictureBuffer") entry inside an Eemt sample-attachments
-// dict atom. VCPRealtimeEncoder (VCP_H264/VCP_HEVC low-latency rate control) requires this attachment on every
-// emitted frame (0x108ce8 returns -12902 when missing) and unconditionally dereferences SWRCMetaData,
-// OriginalBuffer, and RVRABuffer inside DPBReferenceFrames[0..NumberOfReferenceFrames].
-// Note: VideoToolbox's _vtParavirtualizationAtomDataReaderCopyCFDictionary rejects 0-child dict atoms, so
-// every sub-dictionary includes at least one valid typed key.
-__attribute__((noinline)) inline void appendDecodedPictureBuffer(AtomOut &a, uint32_t frameNum,
-                                                                 uint32_t frameNumFromIdr, int64_t ptsValue,
-                                                                 int32_t ptsScale, uint32_t width, uint32_t height) {
-    const uint32_t dpbKv = a.begin(cc("keyv"));
-    atomStrKey(a, "DecodedPictureBuffer");
-    const uint32_t dpbDict = a.begin(cc("dict"));
-    atomKeyInt(a, "FrameNumberFromIDR", int64_t(frameNumFromIdr));
-    atomKeyInt(a, "LongTermFrameNumberFromIDR", 0);
-    atomKeyInt(a, "HowManyShortTermFromIDR", int64_t(frameNumFromIdr));
-    atomKeyInt(a, "NumberOfReferenceFrames", 0);
+// One entry in VCPRealtimeEncoder's DecodedPictureBuffer / SetDPB DPBReferenceFrames array.
+// ReferenceType matches VCPRealtimeEncoder's SW DPB check: 0 = N/A (non-ref), 1 = short_term, 2 = long_term.
+struct DpbRef {
+    uint32_t frameNumber = 0;
+    uint32_t frameNumberFromIdr = 0;
+    int32_t ptsScale = 0;
+    uint8_t referenceType = 0;
+    int64_t ptsValue = 0;
+};
 
-    const uint32_t refsKv = a.begin(cc("keyv"));
-    atomStrKey(a, "DPBReferenceFrames");
-    const uint32_t refsArr = a.begin(cc("aray"));
-    const uint32_t ref0 = a.begin(cc("dict"));
-    atomKeyInt(a, "FrameNumber", int64_t(frameNum));
-    atomKeyInt(a, "FrameNumberFromIDR", int64_t(frameNumFromIdr));
-    atomKeyInt(a, "ReferenceType", 0);
-    atomKeyInt(a, "PresentationTimestamp", ptsValue);
-    atomKeyInt(a, "PTSTimescale", int64_t(ptsScale));
+constexpr uint32_t MaxDpbRefs = 15;
+
+// Per-frame VCPRealtimeEncoder options parsed from efrm's `,fpr` bplist.
+struct DpbFrameOpts {
+    bool forceKeyFrame = false;
+    bool isIdr = false;
+    bool markAsLtr = false;
+    bool nonRef = false;
+    bool hasSetDpb = false;
+    int32_t replaceLtrFrame = -1;
+    uint32_t setDpbCount = 0;
+    DpbRef setDpbRefs[MaxDpbRefs];
+};
+
+__attribute__((noinline)) inline void parseDpbRefDict(const BplistView &bp, uint64_t dictIdx, DpbRef &out) {
+    memset(&out, 0, sizeof out);
+    bp.forEachDict(dictIdx, [&](const char *k, uint64_t vi) {
+        int64_t iv = 0;
+        if (!strcmp(k, "FrameNumber") && bp.readInt64(vi, iv) && iv >= 0) out.frameNumber = uint32_t(iv);
+        else if (!strcmp(k, "FrameNumberFromIDR") && bp.readInt64(vi, iv) && iv >= 0) out.frameNumberFromIdr = uint32_t(iv);
+        else if (!strcmp(k, "ReferenceType") && bp.readInt64(vi, iv) && iv >= 0 && iv <= 2) out.referenceType = uint8_t(iv);
+        else if (!strcmp(k, "PresentationTimestamp") && bp.readInt64(vi, iv)) out.ptsValue = iv;
+        else if (!strcmp(k, "PTSTimescale") && bp.readInt64(vi, iv)) out.ptsScale = int32_t(iv);
+    });
+}
+
+__attribute__((noinline)) inline void parseSetDpbDict(const BplistView &bp, uint64_t dictIdx, DpbFrameOpts &out) {
+    out.hasSetDpb = true;
+    out.setDpbCount = 0;
+    bp.forEachDict(dictIdx, [&](const char *dk, uint64_t dvi) {
+        if (!strcmp(dk, "DPBReferenceFrames")) {
+            bp.forEachArray(dvi, [&](uint64_t elemIdx) {
+                if (out.setDpbCount < MaxDpbRefs) {
+                    DpbRef ref;
+                    parseDpbRefDict(bp, elemIdx, ref);
+                    if (ref.referenceType != 0) out.setDpbRefs[out.setDpbCount++] = ref;
+                }
+            });
+        }
+    });
+}
+
+__attribute__((noinline)) inline void parseEncodeFrameOptions(const BplistView &bp, uint64_t top, DpbFrameOpts &out) {
+    memset(&out, 0, sizeof out);
+    out.replaceLtrFrame = -1;
+    bp.forEachDict(top, [&](const char *key, uint64_t valIdx) {
+        if (!strcmp(key, "EncoderForceKeyframe") || !strcmp(key, "ForceKeyFrame")) {
+            bool b = false;
+            if (bp.readBool(valIdx, b) && b) out.forceKeyFrame = true;
+        } else if (!strcmp(key, "UserFrameType")) {
+            int64_t v = -1;
+            if (bp.readInt64(valIdx, v)) {
+                if (v == 3) { out.forceKeyFrame = true; out.isIdr = true; }
+                else if (v == 2) out.nonRef = true;
+            }
+        } else if (!strcmp(key, "RequestNonReferenceFrame")) {
+            bool b = false;
+            if (bp.readBool(valIdx, b) && b) out.nonRef = true;
+        } else if (!strcmp(key, "MarkCurrentFrameAsLTR")) {
+            bool b = false;
+            if (bp.readBool(valIdx, b) && b) out.markAsLtr = true;
+        } else if (!strcmp(key, "FrameNumForLTRToReplace")) {
+            int64_t v = -1;
+            if (bp.readInt64(valIdx, v) && v >= 0) out.replaceLtrFrame = int32_t(v);
+        } else if (!strcmp(key, "SetDPB")) {
+            parseSetDpbDict(bp, valIdx, out);
+        }
+    });
+}
+
+// Updates the tracked DPB state for one emitted frame and produces the current frame entry plus
+// the prior reference list (priorCount <= MaxDpbRefs) to emit in Eemt's DecodedPictureBuffer.
+__attribute__((noinline)) inline uint32_t updateEncoderDpb(DpbRef *tracked, uint32_t &trackedCount,
+                                                           uint32_t &longTermFromIdr, const DpbFrameOpts &opts,
+                                                           bool key, uint32_t frameNum, uint32_t frameNumFromIdr,
+                                                           int64_t ptsValue, int32_t ptsScale, DpbRef &curOut,
+                                                           DpbRef *priorOut) {
+    const uint8_t curRefType = opts.markAsLtr ? 2u : (opts.nonRef ? 0u : 1u);
+    curOut = {};
+    curOut.frameNumber = frameNum;
+    curOut.frameNumberFromIdr = frameNumFromIdr;
+    curOut.referenceType = curRefType;
+    curOut.ptsValue = ptsValue;
+    curOut.ptsScale = ptsScale;
+
+    uint32_t priorCount = 0;
+    const bool resetDpb = opts.isIdr || (key && !opts.hasSetDpb);
+    if (resetDpb) {
+        longTermFromIdr = 0;
+    } else {
+        const DpbRef *src = opts.hasSetDpb ? opts.setDpbRefs : tracked;
+        const uint32_t srcCount = opts.hasSetDpb ? opts.setDpbCount : trackedCount;
+        for (uint32_t i = 0; i < srcCount && priorCount < MaxDpbRefs; ++i) {
+            const DpbRef &r = src[i];
+            if (r.referenceType == 0 || r.frameNumber == frameNum) continue;
+            if (opts.replaceLtrFrame >= 0 && r.frameNumber == uint32_t(opts.replaceLtrFrame)) continue;
+            priorOut[priorCount++] = r;
+        }
+    }
+    if (curRefType == 2u) ++longTermFromIdr;
+
+    // Update tracked DPB for the next frame (evict oldest short-term if full).
+    uint32_t nextCount = 0;
+    for (uint32_t i = 0; i < priorCount && nextCount < MaxDpbRefs; ++i) tracked[nextCount++] = priorOut[i];
+    if (curRefType != 0u) {
+        if (nextCount >= MaxDpbRefs) {
+            uint32_t dropIdx = 0;
+            for (uint32_t i = 0; i < nextCount; ++i) {
+                if (tracked[i].referenceType == 1u) { dropIdx = i; break; }
+            }
+            for (uint32_t i = dropIdx + 1; i < nextCount; ++i) tracked[i - 1] = tracked[i];
+            --nextCount;
+        }
+        tracked[nextCount++] = curOut;
+    }
+    trackedCount = nextCount;
+    return priorCount;
+}
+
+__attribute__((noinline)) inline void appendDpbRefEntry(AtomOut &a, const DpbRef &ref, uint32_t width, uint32_t height) {
+    const uint32_t entry = a.begin(cc("dict"));
+    atomKeyInt(a, "FrameNumber", int64_t(ref.frameNumber));
+    atomKeyInt(a, "FrameNumberFromIDR", int64_t(ref.frameNumberFromIdr));
+    atomKeyInt(a, "ReferenceType", int64_t(ref.referenceType));
+    atomKeyInt(a, "PresentationTimestamp", ref.ptsValue);
+    atomKeyInt(a, "PTSTimescale", int64_t(ref.ptsScale));
 
     const uint32_t swrcKv = a.begin(cc("keyv"));
     atomStrKey(a, "SWRCMetaData");
@@ -751,7 +875,34 @@ __attribute__((noinline)) inline void appendDecodedPictureBuffer(AtomOut &a, uin
     a.end(rvraDict);
     a.end(rvraKv);
 
-    a.end(ref0);
+    a.end(entry);
+}
+
+// Appends the kVTSampleAttachment_GetDPB ("DecodedPictureBuffer") entry inside an Eemt sample-attachments
+// dict atom. VCPRealtimeEncoder (VCP_H264/VCP_HEVC low-latency rate control) requires this attachment on every
+// emitted frame (0x108ce8 returns -12902 when missing), unconditionally dereferences SWRCMetaData,
+// OriginalBuffer, and RVRABuffer inside DPBReferenceFrames[0..NumberOfReferenceFrames], and verifies
+// every SW DPB entry's FrameNumber and ReferenceType (1 = short_term, 2 = long_term) at 0x100020.
+// Note: VideoToolbox's _vtParavirtualizationAtomDataReaderCopyCFDictionary rejects 0-child dict atoms, so
+// every sub-dictionary includes at least one valid typed key.
+__attribute__((noinline)) inline void appendDecodedPictureBuffer(AtomOut &a, const DpbRef &cur,
+                                                                 const DpbRef *prior, uint32_t priorCount,
+                                                                 uint32_t longTermFromIdr,
+                                                                 uint32_t width, uint32_t height) {
+    if (priorCount > MaxDpbRefs) priorCount = MaxDpbRefs;
+    const uint32_t dpbKv = a.begin(cc("keyv"));
+    atomStrKey(a, "DecodedPictureBuffer");
+    const uint32_t dpbDict = a.begin(cc("dict"));
+    atomKeyInt(a, "FrameNumberFromIDR", int64_t(cur.frameNumberFromIdr));
+    atomKeyInt(a, "LongTermFrameNumberFromIDR", int64_t(longTermFromIdr));
+    atomKeyInt(a, "HowManyShortTermFromIDR", int64_t(cur.frameNumberFromIdr));
+    atomKeyInt(a, "NumberOfReferenceFrames", int64_t(priorCount));
+
+    const uint32_t refsKv = a.begin(cc("keyv"));
+    atomStrKey(a, "DPBReferenceFrames");
+    const uint32_t refsArr = a.begin(cc("aray"));
+    appendDpbRefEntry(a, cur, width, height);
+    for (uint32_t i = 0; i < priorCount; ++i) appendDpbRefEntry(a, prior[i], width, height);
     a.end(refsArr);
     a.end(refsKv);
     a.end(dpbDict);
