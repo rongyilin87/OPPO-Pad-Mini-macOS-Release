@@ -1355,7 +1355,7 @@ __attribute__((noinline)) void dropOutstanding(Session *s) {
         e.s64(cc(",frm"), frame);
         e.s32(cc(",err"), 0);
         e.u32(cc(",inf"), (sync ? 0 : 1) | 2);   // kVTDecodeInfo_Asynchronous | kVTDecodeInfo_FrameDropped
-        if (sendDemt(s, e, message, request, frame, sync)) vt_host_frames_dropped = vt_host_frames_dropped + 1;
+        if (sendDemt(s, e, message, request, frame, sync, false)) vt_host_frames_dropped = vt_host_frames_dropped + 1;
         ++s->statDropped;
     }
 }
@@ -1455,6 +1455,14 @@ __attribute__((noinline)) bool feedInput(Session *s) {
         failed(8, r);
         out.queued = false;
         if (s->pendingFrames) --s->pendingFrames;
+        bool wasOutstanding = false;
+        for (unsigned i = 0; i < s->outstandingCount; ++i)
+            if (s->outstanding[i] == input.frame) { s->outstanding[i] = s->outstanding[--s->outstandingCount]; wasOutstanding = true; break; }
+        if (wasOutstanding) {
+            IOLockUnlock(s->lock);
+            handOverDropped(s, input.frame, false);
+            IOLockLock(s->lock);
+        }
     }
     return true;
 }
@@ -1484,6 +1492,7 @@ __attribute__((noinline)) void answerFinish(Session *s) {
         clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
         return;
     }
+    const bool wasDraining = s->draining;
     if (s->outstandingCount) {
         // Handed over failed, these frames are VideoToolbox's no more: those still waiting go too (isOutstanding keeps the
         // device's late ones from being handed over again).
@@ -1492,6 +1501,13 @@ __attribute__((noinline)) void answerFinish(Session *s) {
         dropOutstanding(s);
         IOLockLock(s->lock);
         s->pendingFrames = 0;
+    }
+    if (wasDraining) {
+        s->draining = false;
+        IOLockUnlock(s->lock);
+        const int r = decoderCommand(s, DecCmdStart);
+        if (r) failed(59, r);
+        IOLockLock(s->lock);
     }
     Header h;
     h.type = cc("dfin");
@@ -1506,25 +1522,29 @@ __attribute__((noinline)) void answerFinish(Session *s) {
 
 // A drain's end (its LAST buffer, or EOS): the decoder takes frames again.
 __attribute__((noinline)) void endDrain(Session *s) {
-    int64_t *gone = static_cast<int64_t *>(IOMallocData(64 * sizeof(int64_t)));
     IOLockLock(s->lock);
     const bool draining = s->draining;
     s->draining = false;
-    unsigned goneCount = 0;
     if (draining) {
-        for (unsigned i = 0; i < s->outstandingCount;) {
-            bool waiting = false;
-            for (unsigned at = s->inputTail; at != s->inputHead && !waiting; ++at)
-                waiting = s->inputs[at % MaxInputs].frame == s->outstanding[i];
-            if (waiting || !gone || goneCount == 64) { ++i; continue; }
-            gone[goneCount++] = s->outstanding[i];
-            s->outstanding[i] = s->outstanding[--s->outstandingCount];
+        for (;;) {
+            int64_t gone[16];
+            unsigned goneCount = 0;
+            for (unsigned i = 0; i < s->outstandingCount && goneCount < 16;) {
+                bool waiting = false;
+                for (unsigned at = s->inputTail; at != s->inputHead && !waiting; ++at)
+                    waiting = s->inputs[at % MaxInputs].frame == s->outstanding[i];
+                if (waiting) { ++i; continue; }
+                gone[goneCount++] = s->outstanding[i];
+                s->outstanding[i] = s->outstanding[--s->outstandingCount];
+            }
+            if (!goneCount) break;
+            IOLockUnlock(s->lock);
+            for (unsigned i = 0; i < goneCount; ++i) handOverDropped(s, gone[i], false);
+            IOLockLock(s->lock);
         }
         s->pendingFrames = s->inputHead - s->inputTail;
     }
     IOLockUnlock(s->lock);
-    for (unsigned i = 0; i < goneCount; ++i) handOverDropped(s, gone[i]);
-    if (gone) IOFreeData(gone, 64 * sizeof(int64_t));
     if (draining) {
         const int r = decoderCommand(s, DecCmdStart);
         if (r) failed(56, r);
@@ -1610,6 +1630,12 @@ void workerMain(void *argument, wait_result_t) {
                 }
                 if (s->lastInputAt + idleFor < deadline) deadline = s->lastInputAt + idleFor;
             }
+            if (s->syncReplyCount) {
+                IOLockUnlock(s->lock);
+                releaseAsync(s);
+                IOLockLock(s->lock);
+                if (s->stopping || evictNow(s) || s->eventHead != s->eventTail) break;
+            }
             if (s->finishWanted && s->finishDeadline < deadline) deadline = s->finishDeadline;
             if (s->evictDrainUntil && s->evictDrainUntil < deadline) deadline = s->evictDrainUntil;
             IOLockSleepDeadline(s->lock, &s->events, deadline, THREAD_UNINT);
@@ -1691,19 +1717,21 @@ void workerMain(void *argument, wait_result_t) {
             IOLockUnlock(s->lock);
         }
     }
-    const bool lateFinish = s->finishWanted;
-    Header lateH;
-    lateH.type = cc("dfin");
-    memcpy(lateH.uuid, s->uuid, 16);
-    lateH.request = s->finishRequest;
-    s->finishWanted = s->draining = false;
-    s->workerRunning = false;
-    IOLockUnlock(s->lock);
-    if (lateFinish) {
+    for (;;) {
+        if (!s->finishWanted) break;
+        Header lateH;
+        lateH.type = cc("dfin");
+        memcpy(lateH.uuid, s->uuid, 16);
+        lateH.request = s->finishRequest;
+        s->finishWanted = s->draining = false;
+        IOLockUnlock(s->lock);
         dropOutstanding(s);
         replyStatus(s->client, lateH, 0);
+        IOLockLock(s->lock);
     }
+    s->workerRunning = false;
     IOLockWakeup(s->lock, &s->workerRunning, false);
+    IOLockUnlock(s->lock);
     thread_terminate(current_thread());
 }
 
@@ -2332,16 +2360,20 @@ void encoderWorkerMain(void *argument, wait_result_t) {
             failed(89, 0);
         }
     }
-    const bool lateFinish = s->finishWanted;
-    Header lateH;
-    lateH.type = cc("ecfr");
-    memcpy(lateH.uuid, s->uuid, 16);
-    lateH.request = s->finishRequest;
-    s->finishWanted = s->draining = false;
+    for (;;) {
+        if (!s->finishWanted) break;
+        Header lateH;
+        lateH.type = cc("ecfr");
+        memcpy(lateH.uuid, s->uuid, 16);
+        lateH.request = s->finishRequest;
+        s->finishWanted = s->draining = false;
+        IOLockUnlock(s->lock);
+        replyStatus(s->client, lateH, 0);
+        IOLockLock(s->lock);
+    }
     s->workerRunning = false;
-    IOLockUnlock(s->lock);
-    if (lateFinish) replyStatus(s->client, lateH, 0);
     IOLockWakeup(s->lock, &s->workerRunning, false);
+    IOLockUnlock(s->lock);
     thread_terminate(current_thread());
 }
 
@@ -3294,7 +3326,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         IOLog("vt %u behind (%u): keeps layers 0-%u\n", s->v4l2, waiting, kept);
         IOLockLock(s->lock);
     }
-    if (s->inputHead - s->inputTail >= MaxInputs) {
+    if (s->inputHead - s->inputTail >= MaxInputs || s->outstandingCount >= MaxInputs) {
         IOLockUnlock(s->lock);
         IOFree(bytes, capacity);
         failed(6, 0);
@@ -3321,6 +3353,55 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     IOLockWakeup(s->lock, &s->events, false);
     vt_host_frames_in = vt_host_frames_in + 1;
     return 0;
+}
+
+__attribute__((noinline)) void handleEncodeFinish(Client *c, Session *s, const Header &h) {
+    if (!s) { replyStatus(c, h, 0); return; }
+    bool running = false;
+    bool hadPrev = false;
+    Header prevH = h;
+    IOLockLock(s->lock);
+    running = s->workerRunning;
+    if (running) {
+        if (s->finishWanted) {
+            hadPrev = true;
+            prevH.request = s->finishRequest;
+        }
+        s->finishWanted = true;
+        s->finishRequest = h.request;
+        clock_interval_to_deadline(2000, kMillisecondScale, &s->finishDeadline);
+    }
+    IOLockUnlock(s->lock);
+    if (hadPrev) replyStatus(c, prevH, 0);
+    if (running) IOLockWakeup(s->lock, &s->events, false);
+    else replyStatus(c, h, 0);
+}
+
+__attribute__((noinline)) void handleDecodeFinish(Client *c, Session *s, const Header &h) {
+    if (!s) { replyStatus(c, h, 0); return; }
+    bool running = false;
+    bool hadPrev = false;
+    Header prevH = h;
+    IOLockLock(s->lock);
+    running = s->workerRunning;
+    if (running) {
+        if (s->finishWanted) {
+            hadPrev = true;
+            prevH.request = s->finishRequest;
+        }
+        s->finishWanted = true;
+        s->finishRequest = h.request;
+        clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
+        s->pendingAtDeadline = s->pendingFrames;
+    }
+    IOLockUnlock(s->lock);
+    if (hadPrev) replyStatus(c, prevH, 0);
+    if (running) {
+        IOLockWakeup(s->lock, &s->events, false);
+    } else {
+        dropOutstanding(s);
+        replyStatus(c, h, 0);
+    }
 }
 
 }  // namespace
@@ -3472,28 +3553,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         break;
     }
     case cc("ecfr"):
-        if (s) {
-            bool running = false;
-            bool hadPrev = false;
-            Header prevH = h;
-            IOLockLock(s->lock);
-            running = s->workerRunning;
-            if (running) {
-                if (s->finishWanted) {
-                    hadPrev = true;
-                    prevH.request = s->finishRequest;
-                }
-                s->finishWanted = true;
-                s->finishRequest = h.request;
-                clock_interval_to_deadline(2000, kMillisecondScale, &s->finishDeadline);
-            }
-            IOLockUnlock(s->lock);
-            if (hadPrev) replyStatus(c, prevH, 0);
-            if (running) IOLockWakeup(s->lock, &s->events, false);
-            else replyStatus(c, h, 0);
-        } else {
-            replyStatus(c, h, 0);
-        }
+        handleEncodeFinish(c, s, h);
         break;
     case cc("einv"):
         if (s) teardown(s);
@@ -3587,33 +3647,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         break;
     }
     case cc("dfin"):
-        if (s) {
-            bool running = false;
-            bool hadPrev = false;
-            Header prevH = h;
-            IOLockLock(s->lock);
-            running = s->workerRunning;
-            if (running) {
-                if (s->finishWanted) {
-                    hadPrev = true;
-                    prevH.request = s->finishRequest;
-                }
-                s->finishWanted = true;
-                s->finishRequest = h.request;
-                clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
-                s->pendingAtDeadline = s->pendingFrames;
-            }
-            IOLockUnlock(s->lock);
-            if (hadPrev) replyStatus(c, prevH, 0);
-            if (running) {
-                IOLockWakeup(s->lock, &s->events, false);
-            } else {
-                dropOutstanding(s);
-                replyStatus(c, h, 0);
-            }
-        } else {
-            replyStatus(c, h, 0);
-        }
+        handleDecodeFinish(c, s, h);
         break;
     case cc("dinv"):
         if (s) logEnd(s, "dinv");

@@ -22,6 +22,8 @@
 #include "Opd2515Rproc.h"
 #include "Opd2515VideoProto.h"
 #include "QcomIrisDevice.h"
+#undef ALIGN
+#include <sys/sysctl.h>
 extern "C" {
 #include "ArmSmmu4KLive.h"
 #include "QcomIrisMmu.h"
@@ -1189,7 +1191,52 @@ extern "C" void opd2515_video_get_hwmon(uint8_t *outReady, uint8_t *outPowered, 
     if (outCbFsr) *outCbFsr = (gV.ready && gV.smmu.va) ? mmioRd32(gV.smmu.va, gV.cbOff + 0x58u) : 0xffffffffu;
 }
 
+static int opd2515_vt_diag_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    constexpr size_t kBufSz = 4096;
+    char *buf = static_cast<char *>(IOMallocData(kBufSz));
+    if (!buf) return ENOMEM;
+    size_t off = 0;
+    const uint32_t fsr = (gV.ready && gV.smmu.va) ? mmioRd32(gV.smmu.va, gV.cbOff + 0x58u) : 0u;
+    int n = snprintf(buf + off, kBufSz - off,
+        "ready=%u core=%u pow=%u susp=%u fsr=0x%x irqs=%d | vt: stage=%u opens=%u msgs=%u sent=%u drop=%u | "
+        "media: open=%u close=%u srcChg=%u inQ=%u outQ=%u outDone=%u errBuf=%u fail=%u(0x%x) | "
+        "host: sess=%u in=%u out=%u drop=%u skip=%u err=%u(stg=%u val=%d) unk=%u(0x%x) rep=%u\n",
+        gV.ready ? 1u : 0u, static_cast<unsigned>(gV.core.state), gV.core.powered ? 1u : 0u,
+        gV.core.suspended ? 1u : 0u, fsr, native_video_stats[3],
+        vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_sent, vt_paravirt_dropped,
+        iris_media_stats[0], iris_media_stats[1], iris_media_stats[2],
+        iris_media_stats[9], iris_media_stats[10], iris_media_stats[11], iris_media_stats[12],
+        iris_media_stats[4], iris_media_stats[5],
+        vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_frames_dropped, vt_host_frames_skipped,
+        vt_host_errors, vt_host_error_stage, vt_host_error_value, vt_host_unknown, vt_host_last_unknown, vt_host_replies);
+    if (n > 0) off += (static_cast<size_t>(n) < kBufSz - off) ? static_cast<size_t>(n) : (kBufSz - off - 1);
+    const uint32_t tc = vt_host_trace_count;
+    const uint32_t start = tc > 16 ? tc - 16 : 0;
+    for (uint32_t i = start; i < tc && off + 16 < kBufSz; ++i) {
+        n = snprintf(buf + off, kBufSz - off, "trace[%u]: %s\n", i, vt_host_trace[i % 64]);
+        if (n > 0) off += (static_cast<size_t>(n) < kBufSz - off) ? static_cast<size_t>(n) : (kBufSz - off - 1);
+    }
+    for (uint32_t i = 0; i < native_video_fw_errors && i < 6 && off + 16 < kBufSz; ++i) {
+        n = snprintf(buf + off, kBufSz - off, "fwerr[%u]: %s\n", i, native_video_fw_error[i]);
+        if (n > 0) off += (static_cast<size_t>(n) < kBufSz - off) ? static_cast<size_t>(n) : (kBufSz - off - 1);
+    }
+    const int err = SYSCTL_OUT(req, buf, off + 1);
+    IOFreeData(buf, kBufSz);
+    return err;
+}
+
+static struct sysctl_oid opd2515_vt_diag_oid;
+
 extern "C" void opd2515_video_init(void) {
+    opd2515_vt_diag_oid.oid_parent = &sysctl__kern_children;
+    opd2515_vt_diag_oid.oid_number = OID_AUTO;
+    opd2515_vt_diag_oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    opd2515_vt_diag_oid.oid_name = "opd2515_vt_diag";
+    opd2515_vt_diag_oid.oid_handler = opd2515_vt_diag_sysctl;
+    opd2515_vt_diag_oid.oid_fmt = "A";
+    opd2515_vt_diag_oid.oid_descr = "OPD2515 Iris4 VideoToolbox live diagnostics";
+    opd2515_vt_diag_oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&opd2515_vt_diag_oid);
     sm8845_usbcon_register_cmd(parseVideoCmd);
     thread_t th = nullptr;
     if (kernel_thread_start(videoBootInitThread, nullptr, &th) == KERN_SUCCESS) {
