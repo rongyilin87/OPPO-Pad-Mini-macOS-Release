@@ -414,10 +414,12 @@ struct Session {
     int64_t lastShownUs = INT64_MIN;
     uint32_t deliveryLimitFps = 0;
     unsigned inputHead = 0, inputTail = 0;
-    // An outstanding dfin: its request, answered when pendingFrames is 0 or at finishDeadline.
+    // An outstanding dfin or dinv: its request, answered by the worker.
     bool finishWanted = false, draining = false;
     uint64_t finishRequest = 0;
     uint64_t finishDeadline = 0;
+    bool invalidateWanted = false;
+    uint64_t invalidateRequest = 0;
     uint32_t pendingAtDeadline = 0;   // pendingFrames when finishDeadline was last set: fewer since, the deadline moves on
     Event events[64];
     unsigned eventHead = 0, eventTail = 0;
@@ -820,7 +822,7 @@ bool hostRequest(Session *s, Writer &w, const uint8_t *buffer, uint64_t request)
     IOLockLock(s->lock);
     AbsoluteTime deadline;
     clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
-    while (!s->replied && !s->stopping && !s->evict)
+    while (!s->replied && !s->stopping && !s->evict && !s->invalidateWanted)
         if (IOLockSleepDeadline(s->lock, &s->replied, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
     const bool replied = s->replied;
     s->awaitedRequest = 0;
@@ -1370,7 +1372,7 @@ __attribute__((noinline)) void handOverDropped(Session *s, int64_t frame, bool w
 // The frames that never came out (a codec that dropped them, a decoder too small for the stream, a device session let go): each
 // handed over as dropped -- not failed: a failed frame kills the lock screen's player (11-04, an evicted session's). Not waited for, as emitFrame's Demt is not: each was a round trip to the player's process (40 ms for the lock screen's), and
 // the guest's answers cannot come while its thread is in a send to this side (selector 3) waiting for the worker.
-__attribute__((noinline)) void dropOutstanding(Session *s) {
+__attribute__((noinline)) void dropOutstanding(Session *s, bool waitForGuest = false) {
     for (;;) {
         IOLockLock(s->lock);
         if (!s->outstandingCount) { IOLockUnlock(s->lock); return; }
@@ -1384,7 +1386,14 @@ __attribute__((noinline)) void dropOutstanding(Session *s) {
         e.s64(cc(",frm"), frame);
         e.s32(cc(",err"), 0);
         e.u32(cc(",inf"), (sync ? 0 : 1) | 2);   // kVTDecodeInfo_Asynchronous | kVTDecodeInfo_FrameDropped
-        if (sendDemt(s, e, message, request, frame, sync, false)) vt_host_frames_dropped = vt_host_frames_dropped + 1;
+        bool sent = false;
+        if (waitForGuest) {
+            sent = hostRequest(s, e, message, request);
+            if (sync) answerFrame(s, frame, 0);
+        } else {
+            sent = sendDemt(s, e, message, request, frame, sync, false);
+        }
+        if (sent) vt_host_frames_dropped = vt_host_frames_dropped + 1;
         ++s->statDropped;
     }
 }
@@ -1637,10 +1646,10 @@ void workerMain(void *argument, wait_result_t) {
     for (;;) {
         IOLockLock(s->lock);
         for (;;) {
-            if (s->stopping || evictNow(s) || s->eventHead != s->eventTail) break;
+            if (s->stopping || s->invalidateWanted || evictNow(s) || s->eventHead != s->eventTail) break;
             if (feedInput(s)) continue;
             answerFinish(s);
-            if (s->stopping || evictNow(s) || s->eventHead != s->eventTail) break;
+            if (s->stopping || s->invalidateWanted || evictNow(s) || s->eventHead != s->eventTail) break;
             // The lock screen's player reads each clip to its end with a new session and lets the old one go only much later
             // (its -dec): each held its device session, some 300 MB of the host's memory and one of the reference decoder's eight, until
             // the host ran out (and the reference decoder refused the ninth). A session with every frame handed over after a dfin, or given
@@ -1672,11 +1681,43 @@ void workerMain(void *argument, wait_result_t) {
                 IOLockUnlock(s->lock);
                 releaseAsync(s);
                 IOLockLock(s->lock);
-                if (s->stopping || evictNow(s) || s->eventHead != s->eventTail) break;
+                if (s->stopping || s->invalidateWanted || evictNow(s) || s->eventHead != s->eventTail) break;
             }
             if (s->finishWanted && s->finishDeadline < deadline) deadline = s->finishDeadline;
             if (s->evictDrainUntil && s->evictDrainUntil < deadline) deadline = s->evictDrainUntil;
             IOLockSleepDeadline(s->lock, &s->events, deadline, THREAD_UNINT);
+        }
+        if (s->invalidateWanted) {
+            Header invH;
+            invH.type = cc("dinv");
+            memcpy(invH.uuid, s->uuid, 16);
+            invH.request = s->invalidateRequest;
+            s->invalidateWanted = false;
+            const bool finish = s->finishWanted;
+            Header finH;
+            finH.type = cc("dfin");
+            memcpy(finH.uuid, s->uuid, 16);
+            finH.request = s->finishRequest;
+            s->finishWanted = s->draining = false;
+            discardInputs(s, nullptr, 0);
+            IOLockUnlock(s->lock);
+            // Wait for the guest to acknowledge every dropped Demt BEFORE replying to dinv,
+            // so VTDecompressionSessionInvalidate does not tear down its Demt receiver first.
+            if (s->outstandingCount) dropOutstanding(s, true);
+            answerAllFrames(s, -12903);
+            if (finish) replyStatus(s->client, finH, 0);
+            closeDevice(s);
+            IOLockLock(s->lock);
+            s->pendingFrames = 0;
+            s->outstandingCount = 0;
+            s->idleClosed = s->finished = s->evict = s->resync = false;
+            s->decodeOrder = false;
+            s->sentDemtCount = 0;
+            s->workerRunning = false;
+            IOLockWakeup(s->lock, &s->workerRunning, false);
+            IOLockUnlock(s->lock);
+            replyStatus(s->client, invH, 0);
+            thread_terminate(current_thread());
         }
         if (idle || (s->evict && !s->stopping && evictNow(s))) {
             // Let go: what still waits and what is inside the codec handed over (dropped), the device session closed. The next
@@ -1757,16 +1798,34 @@ void workerMain(void *argument, wait_result_t) {
         }
     }
     for (;;) {
-        if (!s->finishWanted) break;
-        Header lateH;
-        lateH.type = cc("dfin");
-        memcpy(lateH.uuid, s->uuid, 16);
-        lateH.request = s->finishRequest;
-        s->finishWanted = s->draining = false;
-        IOLockUnlock(s->lock);
-        dropOutstanding(s);
-        replyStatus(s->client, lateH, 0);
-        IOLockLock(s->lock);
+        if (s->finishWanted) {
+            Header lateH;
+            lateH.type = cc("dfin");
+            memcpy(lateH.uuid, s->uuid, 16);
+            lateH.request = s->finishRequest;
+            s->finishWanted = s->draining = false;
+            IOLockUnlock(s->lock);
+            dropOutstanding(s, true);
+            replyStatus(s->client, lateH, 0);
+            IOLockLock(s->lock);
+            continue;
+        }
+        if (s->invalidateWanted) {
+            Header invH;
+            invH.type = cc("dinv");
+            memcpy(invH.uuid, s->uuid, 16);
+            invH.request = s->invalidateRequest;
+            s->invalidateWanted = false;
+            discardInputs(s, nullptr, 0);
+            IOLockUnlock(s->lock);
+            if (s->outstandingCount) dropOutstanding(s, true);
+            answerAllFrames(s, -12903);
+            closeDevice(s);
+            replyStatus(s->client, invH, 0);
+            IOLockLock(s->lock);
+            continue;
+        }
+        break;
     }
     s->workerRunning = false;
     IOLockWakeup(s->lock, &s->workerRunning, false);
@@ -3715,9 +3774,24 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         handleDecodeFinish(c, s, h);
         break;
     case cc("dinv"):
-        if (s) logEnd(s, "dinv");
-        if (s) teardown(s);
-        if (s) answerAllFrames(s, -12903);   // kVTInvalidSessionErr: never coming (not at startSession's teardown: a resume's)
+        if (!s) { replyStatus(c, h, 0); break; }
+        logEnd(s, "dinv");
+        {
+            IOLockLock(s->lock);
+            const bool running = s->workerRunning;
+            if (running) {
+                s->invalidateWanted = true;
+                s->invalidateRequest = h.request;
+            }
+            IOLockUnlock(s->lock);
+            if (running) {
+                IOLockWakeup(s->lock, &s->events, false);
+                IOLockWakeup(s->lock, &s->replied, false);
+                break;
+            }
+        }
+        teardown(s);
+        answerAllFrames(s, -12903);
         replyStatus(c, h, 0);
         break;
     case cc("-dec"):
