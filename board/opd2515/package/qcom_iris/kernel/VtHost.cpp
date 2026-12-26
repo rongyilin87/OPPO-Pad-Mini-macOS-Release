@@ -3190,6 +3190,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n);
 // A dfrm: a synchronous one, in decode order, answered after its frame's Demt (answerFrame: Deferred); otherwise answered by the
 // caller with what queueFrame says, at once.
 constexpr int Deferred = 1;
+constexpr int DroppedInline = 2;
 int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t request, bool sync) {
     int64_t frame = 0;
     paramS64(m, n, cc(",frm"), frame);
@@ -3198,6 +3199,13 @@ int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t reques
     if (deferred) s->syncReplies[s->syncReplyCount++] = {frame, request, 0, false};
     IOLockUnlock(s->lock);
     const int error = queueFrame(s, m, n);
+    if (error == DroppedInline) {
+        if (deferred) {
+            handOverDropped(s, frame, false);
+            return Deferred;
+        }
+        return DroppedInline;
+    }
     if (!deferred && !sync && !error) {
         // Asynchronous: answered once fewer than AsyncInFlight of the session's frames are out.
         IOLockLock(s->lock);
@@ -3230,9 +3238,8 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     // A session let go with every frame since its last sync sample kept starts again at any frame, from those.
     if (s->resync) {
         if (!sync && !(s->idleClosed && s->replayable && s->replayCount)) {
-            handOverDropped(s, frame, false);
             vt_host_frames_in = vt_host_frames_in + 1;
-            return 0;
+            return DroppedInline;
         }
         if (s->idleClosed) {
             if (s->lastInputAt >= s->resumeAfter) resumeSession(s);
@@ -3243,9 +3250,8 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
                     nanoseconds_to_absolutetime(1000000000ULL, &second);
                     s->resumeAfter = s->lastInputAt + second;
                 }
-                handOverDropped(s, frame, false);
                 vt_host_frames_in = vt_host_frames_in + 1;
-                return 0;
+                return DroppedInline;
             }
             if (!sync) {
                 IOLockLock(s->lock);
@@ -3310,10 +3316,9 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         // VideoToolbox takes frames back in any order (decode order is not output order).
         IOLockUnlock(s->lock);
         IOFree(bytes, capacity);
-        handOverDropped(s, frame, false);
         vt_host_frames_skipped = vt_host_frames_skipped + 1;
         vt_host_frames_in = vt_host_frames_in + 1;
-        return 0;
+        return DroppedInline;
     }
     if (!s->decodeOrder && s->inputHead - s->inputTail >= MaxBacklog && hevcSession(s) && s->temporalLayers >= 2 && keptLayer(s) > 0 &&
         s->lastInputAt >= s->shedAfter) {
@@ -3639,12 +3644,19 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         }
         const int error = s ? queueFrameAnswered(s, m, n, h.request, sync) : -12903;
         if (error == Deferred) break;
+        const bool droppedInline = (error == DroppedInline);
+        const int replyErr = droppedInline ? 0 : error;
         uint8_t buffer[128];
         Writer w(buffer, sizeof buffer);
         w.header(h.type, FlagReply, h.uuid, h.request);
-        w.s32(cc(",err"), error);
-        w.u32(cc(",inf"), sync ? 0 : 1);
+        w.s32(cc(",err"), replyErr);
+        w.u32(cc(",inf"), (!replyErr && !sync) ? 1 : 0);
         sendToGuest(c, w, buffer);
+        if (droppedInline && s) {
+            int64_t frame = 0;
+            paramS64(m, n, cc(",frm"), frame);
+            handOverDropped(s, frame, false);
+        }
         break;
     }
     case cc("dfin"):
@@ -3679,6 +3691,25 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
     }
     IOLockUnlock(c->lock);
     return 0;
+}
+
+__attribute__((noinline)) size_t vt_host_dump_active(char *buf, size_t cap) {
+    if (!buf || !cap || !gTableLock) return 0;
+    size_t off = 0;
+    IOLockLock(gTableLock);
+    for (Session *s : gTable) {
+        if (!s) continue;
+        if (off + 112 >= cap) break;
+        const int n = snprintf(buf + off, cap - off,
+            "active: v4l2=%u open=%u run=%u pend=%u out=%u fin=%u drn=%u sync=%u demt=%u ev=%u res=%u idle=%u\n",
+            s->v4l2, s->open ? 1u : 0u, s->workerRunning ? 1u : 0u,
+            s->pendingFrames, s->outstandingCount, s->finishWanted ? 1u : 0u,
+            s->draining ? 1u : 0u, s->syncReplyCount, s->sentDemtCount,
+            s->evict ? 1u : 0u, s->resync ? 1u : 0u, s->idleClosed ? 1u : 0u);
+        if (n > 0) off += (static_cast<size_t>(n) < cap - off) ? static_cast<size_t>(n) : (cap - off - 1);
+    }
+    IOLockUnlock(gTableLock);
+    return off;
 }
 
 }  // extern "C"
