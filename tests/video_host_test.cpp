@@ -354,6 +354,115 @@ static void testVtWireBplistAndEncoderProps() {
         verifyEsup(false);
         verifyEsup(true);
     }
+
+    // 7. tinyPlist int64 + appendDecodedPictureBuffer wire validation (VCPRealtimeEncoder 0x108ce8 + VideoToolbox CopyCFDictionary)
+    {
+        // tinyPlist int64 round-trip via BplistView
+        const int64_t samples[] = {0, 1, 682, 1024, 90000, -1, 1000000000LL};
+        for (int64_t want : samples) {
+            uint8_t bpBuf[128] = {};
+            const uint32_t bpLen = tinyPlist(bpBuf, sizeof bpBuf, 'i', &want, sizeof want);
+            assert(bpLen == 50u);
+            BplistView bp;
+            assert(bp.init(bpBuf, bpLen));
+            int64_t got = 0x5555;
+            assert(bp.readInt64(bp.top, got) && got == want);
+        }
+
+        // appendDecodedPictureBuffer inside an sary->aray->dict sample-attachments container
+        uint8_t buf[4096] = {};
+        AtomOut a(buf, sizeof buf);
+        const uint32_t attDict = a.begin(cc("dict"));
+        appendDecodedPictureBuffer(a, 7u, 3u, 123456789LL, 90000, 682u, 1024u);
+        a.end(attDict);
+        assert(a.ok() && a.size() > 256u && a.size() < 3200u);
+
+        auto readStrKey = [](const Atom &atom, char *out, size_t cap) -> bool {
+            if (atom.type != cc("strk")) return false;
+            BplistView bp;
+            return bp.init(atom.body, atom.size) && bp.readString(bp.top, out, cap);
+        };
+        auto readIntVal = [](const Atom &atom, int64_t &out) -> bool {
+            if (atom.type != cc("nmbv")) return false;
+            BplistView bp;
+            return bp.init(atom.body, atom.size) && bp.readInt64(bp.top, out);
+        };
+        auto walkDict = [&](const Atom &dictAtom, auto &&fn) {
+            assert(dictAtom.type == cc("dict"));
+            const uint8_t *p = dictAtom.body, *end = dictAtom.body + dictAtom.size;
+            Atom kv;
+            int count = 0;
+            while (next(p, end, kv)) {
+                assert(kv.type == cc("keyv"));
+                const uint8_t *kp = kv.body, *kend = kv.body + kv.size;
+                Atom kAtom, vAtom;
+                assert(next(kp, kend, kAtom) && next(kp, kend, vAtom) && kp == kend);
+                char key[64] = "";
+                assert(readStrKey(kAtom, key, sizeof key));
+                fn(key, vAtom);
+                ++count;
+            }
+            assert(p == end);
+            // Critical: macOS VideoToolbox _vtParavirtualizationAtomDataReaderCopyCFDictionary rejects empty dicts!
+            assert(count > 0);
+        };
+
+        const uint8_t *topP = buf, *topEnd = buf + a.size();
+        Atom rootDict;
+        assert(next(topP, topEnd, rootDict) && topP == topEnd);
+
+        bool sawDpb = false;
+        walkDict(rootDict, [&](const char *k, const Atom &v) {
+            assert(!strcmp(k, "DecodedPictureBuffer"));
+            sawDpb = true;
+            int topFields = 0;
+            walkDict(v, [&](const char *dk, const Atom &dv) {
+                int64_t iv = -999;
+                if (!strcmp(dk, "FrameNumberFromIDR")) { assert(readIntVal(dv, iv) && iv == 3); topFields |= 1; }
+                else if (!strcmp(dk, "LongTermFrameNumberFromIDR")) { assert(readIntVal(dv, iv) && iv == 0); topFields |= 2; }
+                else if (!strcmp(dk, "HowManyShortTermFromIDR")) { assert(readIntVal(dv, iv) && iv == 3); topFields |= 4; }
+                else if (!strcmp(dk, "NumberOfReferenceFrames")) { assert(readIntVal(dv, iv) && iv == 0); topFields |= 8; }
+                else if (!strcmp(dk, "DPBReferenceFrames")) {
+                    assert(dv.type == cc("aray"));
+                    const uint8_t *ap = dv.body, *aend = dv.body + dv.size;
+                    Atom elem0;
+                    assert(next(ap, aend, elem0) && ap == aend);
+                    int refFields = 0;
+                    walkDict(elem0, [&](const char *rk, const Atom &rv) {
+                        int64_t riv = -999;
+                        if (!strcmp(rk, "FrameNumber")) { assert(readIntVal(rv, riv) && riv == 7); refFields |= 1; }
+                        else if (!strcmp(rk, "FrameNumberFromIDR")) { assert(readIntVal(rv, riv) && riv == 3); refFields |= 2; }
+                        else if (!strcmp(rk, "ReferenceType")) { assert(readIntVal(rv, riv) && riv == 0); refFields |= 4; }
+                        else if (!strcmp(rk, "PresentationTimestamp")) { assert(readIntVal(rv, riv) && riv == 123456789LL); refFields |= 8; }
+                        else if (!strcmp(rk, "PTSTimescale")) { assert(readIntVal(rv, riv) && riv == 90000); refFields |= 16; }
+                        else if (!strcmp(rk, "SWRCMetaData")) {
+                            bool sawAck = false;
+                            walkDict(rv, [&](const char *sk, const Atom &sv) {
+                                int64_t svv = -1;
+                                assert(!strcmp(sk, "Acknowledged") && readIntVal(sv, svv) && svv == 0);
+                                sawAck = true;
+                            });
+                            assert(sawAck);
+                            refFields |= 32;
+                        } else if (!strcmp(rk, "OriginalBuffer") || !strcmp(rk, "RVRABuffer")) {
+                            int dims = 0;
+                            walkDict(rv, [&](const char *bk, const Atom &bv) {
+                                int64_t bvv = -1;
+                                if (!strcmp(bk, "Width")) { assert(readIntVal(bv, bvv) && bvv == 682); dims |= 1; }
+                                else if (!strcmp(bk, "Height")) { assert(readIntVal(bv, bvv) && bvv == 1024); dims |= 2; }
+                            });
+                            assert(dims == 3);
+                            refFields |= (!strcmp(rk, "OriginalBuffer") ? 64 : 128);
+                        }
+                    });
+                    assert(refFields == 255);
+                    topFields |= 16;
+                }
+            });
+            assert(topFields == 31);
+        });
+        assert(sawDpb);
+    }
 }
 
 int main() {

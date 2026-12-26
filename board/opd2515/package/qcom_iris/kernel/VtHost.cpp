@@ -491,6 +491,7 @@ struct Session {
     uint8_t sps[256] = {}, pps[256] = {}, vps[256] = {};
     uint32_t spsSize = 0, ppsSize = 0, vpsSize = 0;
     bool describedToGuest = false;
+    uint32_t encFrameNum = 0, encFrameNumFromIdr = 0;
     // Encoder properties set via eset/emul (kept across startEncoder; applied at start and dynamically).
     uint32_t encBitrate = 0;         // bits/s (AverageBitRate / ConstantBitRate; 0 = Iris default)
     uint32_t encPeakBitrate = 0;     // bits/s (VBVMaxBitRate; 0 = unset)
@@ -1849,51 +1850,6 @@ void teardown(Session *s);
 enum : uint32_t { IocEncoderCmd = 77, EncCmdStart = 0, EncCmdStop = 1, BufFlagKeyframe = 0x8 };
 constexpr uint32_t MaxGuestMessage = 16384;
 
-// Atoms written as FigAtomWriter does: 32-bit big-endian size, type, body.
-class AtomOut {
-public:
-    AtomOut(uint8_t *buffer, uint32_t capacity) : out(buffer), cap(capacity) {}
-    uint32_t begin(uint32_t type) { const uint32_t at = len; uint8_t h[8] = {}; put32(h + 4, type); bytes(h, 8); return at; }
-    void end(uint32_t at) { if (good) put32(out + at, len - at); }
-    void leaf(uint32_t type, const void *data, uint32_t n) { const uint32_t at = begin(type); bytes(data, n); end(at); }
-    void bytes(const void *data, uint32_t n) {
-        if (!good || len + n > cap) { good = false; return; }
-        memcpy(out + len, data, n);
-        len += n;
-    }
-    bool ok() const { return good; }
-    uint32_t size() const { return len; }
-private:
-    uint8_t *out;
-    uint32_t cap, len = 0;
-    bool good = true;
-};
-
-// A property list of one object (a bool, an ASCII string or data), as the atom leaves carry them.
-uint32_t tinyPlist(uint8_t *out, uint32_t capacity, char kind, const void *data, uint32_t n) {
-    uint32_t at = 0;
-    auto put = [&](const void *src, uint32_t count) { if (at + count <= capacity) memcpy(out + at, src, count); at += count; };
-    auto byte = [&](uint8_t b) { put(&b, 1); };
-    put("bplist00", 8);
-    if (kind == 'b') byte(n ? 0x09 : 0x08);
-    else {
-        const uint8_t high = kind == 's' ? 0x50 : 0x40;
-        if (n < 15) byte(uint8_t(high | n));
-        else if (n < 256) { byte(uint8_t(high | 0x0f)); byte(0x10); byte(uint8_t(n)); }
-        else { byte(uint8_t(high | 0x0f)); byte(0x11); byte(uint8_t(n >> 8)); byte(uint8_t(n)); }
-        put(data, n);
-    }
-    const uint32_t table = at;
-    byte(8);   // the one object's offset
-    uint8_t trailer[32] = {};
-    trailer[6] = 1;
-    trailer[7] = 1;
-    put64(trailer + 8, 1);
-    put64(trailer + 24, table);
-    put(trailer, 32);
-    return at <= capacity ? at : 0;
-}
-
 __attribute__((noinline)) void plistLeaf(AtomOut &a, uint32_t type, char kind, const void *data, uint32_t n) {
     uint8_t *buffer = static_cast<uint8_t *>(IOMalloc(512));
     if (!buffer) { a.leaf(type, nullptr, 0); return; }
@@ -1996,7 +1952,7 @@ __attribute__((noinline)) bool describeToGuest(Session *s) {
 
 // Eemt: one coded frame (length-prefixed NAL units), or a frame dropped (data null).
 __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint32_t size, bool key, int32_t error) {
-    const uint32_t capacity = size + 4096;
+    const uint32_t capacity = size + 6144;
     uint8_t *sbuf = static_cast<uint8_t *>(IOMalloc(capacity));
     uint8_t *message = static_cast<uint8_t *>(IOMalloc(MaxGuestMessage));
     if (!sbuf || !message) { if (sbuf) IOFree(sbuf, capacity); if (message) IOFree(message, MaxGuestMessage); return; }
@@ -2052,6 +2008,12 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
         stringKey(a, "DependsOnOthers");
         plistLeaf(a, cc("bulv"), 'b', nullptr, key ? 0 : 1);
         a.end(depends);
+        const uint32_t frameNum = s->encFrameNum++;
+        if (key || frameNum == 0) s->encFrameNumFromIdr = 0;
+        else ++s->encFrameNumFromIdr;
+        appendDecodedPictureBuffer(a, frameNum, s->encFrameNumFromIdr,
+                                   int64_t(be64(f.pts)), int32_t(be32(f.pts + 8)),
+                                   s->width, s->height);
         a.end(attachments);
         a.end(array);
         a.end(sary);
@@ -2519,6 +2481,8 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     s->encScanline = (height + 31u) & ~31u;
     s->spsSize = s->ppsSize = s->vpsSize = 0;
     s->describedToGuest = false;
+    s->encFrameNum = 0;
+    s->encFrameNumFromIdr = 0;
     s->frameHead = s->frameTail = 0;
     s->device = encoderDevice();
     if (s->device == ~0u) return -12908;

@@ -632,4 +632,130 @@ __attribute__((noinline)) inline int buildEncoderSupportedProperties(Plist &p, b
     return p.dict(names, values, n);
 }
 
+// Atoms written as FigAtomWriter does: 32-bit big-endian size, type, body.
+class AtomOut {
+public:
+    AtomOut(uint8_t *buffer, uint32_t capacity) : out(buffer), cap(capacity) {}
+    uint32_t begin(uint32_t type) { const uint32_t at = len; uint8_t h[8] = {}; put32(h + 4, type); bytes(h, 8); return at; }
+    void end(uint32_t at) { if (good) put32(out + at, len - at); }
+    void leaf(uint32_t type, const void *data, uint32_t n) { const uint32_t at = begin(type); bytes(data, n); end(at); }
+    void bytes(const void *data, uint32_t n) {
+        if (!good || len + n > cap) { good = false; return; }
+        memcpy(out + len, data, n);
+        len += n;
+    }
+    bool ok() const { return good; }
+    uint32_t size() const { return len; }
+private:
+    uint8_t *out;
+    uint32_t cap, len = 0;
+    bool good = true;
+};
+
+// A property list of one object (a bool, an int64, an ASCII string or data), as the atom leaves carry them.
+inline uint32_t tinyPlist(uint8_t *out, uint32_t capacity, char kind, const void *data, uint32_t n) {
+    uint32_t at = 0;
+    auto put = [&](const void *src, uint32_t count) { if (at + count <= capacity) memcpy(out + at, src, count); at += count; };
+    auto byte = [&](uint8_t b) { put(&b, 1); };
+    put("bplist00", 8);
+    if (kind == 'b') byte(n ? 0x09 : 0x08);
+    else if (kind == 'i') {
+        int64_t v = 0;
+        if (data && n == sizeof v) memcpy(&v, data, sizeof v);
+        uint8_t be[8];
+        put64(be, uint64_t(v));
+        byte(0x13);
+        put(be, 8);
+    } else {
+        const uint8_t high = kind == 's' ? 0x50 : 0x40;
+        if (n < 15) byte(uint8_t(high | n));
+        else if (n < 256) { byte(uint8_t(high | 0x0f)); byte(0x10); byte(uint8_t(n)); }
+        else { byte(uint8_t(high | 0x0f)); byte(0x11); byte(uint8_t(n >> 8)); byte(uint8_t(n)); }
+        put(data, n);
+    }
+    const uint32_t table = at;
+    byte(8);   // the one object's offset
+    uint8_t trailer[32] = {};
+    trailer[6] = 1;
+    trailer[7] = 1;
+    put64(trailer + 8, 1);
+    put64(trailer + 24, table);
+    put(trailer, 32);
+    return at <= capacity ? at : 0;
+}
+
+__attribute__((noinline)) inline void atomStrKey(AtomOut &a, const char *key) {
+    uint8_t buf[128];
+    const uint32_t n = tinyPlist(buf, sizeof buf, 's', key, uint32_t(strlen(key)));
+    if (n) a.leaf(cc("strk"), buf, n);
+    else a.leaf(cc("strk"), nullptr, 0);
+}
+
+__attribute__((noinline)) inline void atomKeyInt(AtomOut &a, const char *key, int64_t value) {
+    uint8_t buf[128];
+    const uint32_t kv = a.begin(cc("keyv"));
+    uint32_t n = tinyPlist(buf, sizeof buf, 's', key, uint32_t(strlen(key)));
+    if (n) a.leaf(cc("strk"), buf, n);
+    n = tinyPlist(buf, sizeof buf, 'i', &value, sizeof value);
+    if (n) a.leaf(cc("nmbv"), buf, n);
+    a.end(kv);
+}
+
+// Appends the kVTSampleAttachment_GetDPB ("DecodedPictureBuffer") entry inside an Eemt sample-attachments
+// dict atom. VCPRealtimeEncoder (VCP_H264/VCP_HEVC low-latency rate control) requires this attachment on every
+// emitted frame (0x108ce8 returns -12902 when missing) and unconditionally dereferences SWRCMetaData,
+// OriginalBuffer, and RVRABuffer inside DPBReferenceFrames[0..NumberOfReferenceFrames].
+// Note: VideoToolbox's _vtParavirtualizationAtomDataReaderCopyCFDictionary rejects 0-child dict atoms, so
+// every sub-dictionary includes at least one valid typed key.
+__attribute__((noinline)) inline void appendDecodedPictureBuffer(AtomOut &a, uint32_t frameNum,
+                                                                 uint32_t frameNumFromIdr, int64_t ptsValue,
+                                                                 int32_t ptsScale, uint32_t width, uint32_t height) {
+    const uint32_t dpbKv = a.begin(cc("keyv"));
+    atomStrKey(a, "DecodedPictureBuffer");
+    const uint32_t dpbDict = a.begin(cc("dict"));
+    atomKeyInt(a, "FrameNumberFromIDR", int64_t(frameNumFromIdr));
+    atomKeyInt(a, "LongTermFrameNumberFromIDR", 0);
+    atomKeyInt(a, "HowManyShortTermFromIDR", int64_t(frameNumFromIdr));
+    atomKeyInt(a, "NumberOfReferenceFrames", 0);
+
+    const uint32_t refsKv = a.begin(cc("keyv"));
+    atomStrKey(a, "DPBReferenceFrames");
+    const uint32_t refsArr = a.begin(cc("aray"));
+    const uint32_t ref0 = a.begin(cc("dict"));
+    atomKeyInt(a, "FrameNumber", int64_t(frameNum));
+    atomKeyInt(a, "FrameNumberFromIDR", int64_t(frameNumFromIdr));
+    atomKeyInt(a, "ReferenceType", 0);
+    atomKeyInt(a, "PresentationTimestamp", ptsValue);
+    atomKeyInt(a, "PTSTimescale", int64_t(ptsScale));
+
+    const uint32_t swrcKv = a.begin(cc("keyv"));
+    atomStrKey(a, "SWRCMetaData");
+    const uint32_t swrcDict = a.begin(cc("dict"));
+    atomKeyInt(a, "Acknowledged", 0);
+    a.end(swrcDict);
+    a.end(swrcKv);
+
+    const uint32_t origKv = a.begin(cc("keyv"));
+    atomStrKey(a, "OriginalBuffer");
+    const uint32_t origDict = a.begin(cc("dict"));
+    atomKeyInt(a, "Width", int64_t(width));
+    atomKeyInt(a, "Height", int64_t(height));
+    a.end(origDict);
+    a.end(origKv);
+
+    const uint32_t rvraKv = a.begin(cc("keyv"));
+    atomStrKey(a, "RVRABuffer");
+    const uint32_t rvraDict = a.begin(cc("dict"));
+    atomKeyInt(a, "Width", int64_t(width));
+    atomKeyInt(a, "Height", int64_t(height));
+    a.end(rvraDict);
+    a.end(rvraKv);
+
+    a.end(ref0);
+    a.end(refsArr);
+    a.end(refsKv);
+    a.end(dpbDict);
+    a.end(dpbKv);
+}
+
 }  // namespace vtwire
