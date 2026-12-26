@@ -407,7 +407,7 @@ struct Session {
     // The frames sent and not yet given to the device. MaxInputs, not 128: the lock screen's video player sends 100-200 frames at
     // once when a session starts; refused at 128 (-12911), VideoToolbox opened another session without invalidating the first, every
     // few seconds, and each kept a 4K hardware decoder and its buffers on the host (500 MB apiece) until the host ran out of memory.
-    struct Input { int64_t frame; uint8_t *bytes; uint32_t size, capacity; int64_t ptsUs; uint8_t tid; } inputs[MaxInputs];
+    struct Input { int64_t frame; uint8_t *bytes; uint32_t size, capacity; int64_t ptsUs; uint8_t tid; uint8_t state; } inputs[MaxInputs];
     // The presentation times (microseconds, -1 unknown) of the frames given to the device, by frame % FrameTimes; and that of the
     // last frame handed over with pixels (INT64_MIN: none yet).
     struct FrameTime { int64_t frame = -1, ptsUs = -1; } frameTimes[FrameTimes];
@@ -1219,14 +1219,40 @@ unsigned asyncOut(Session *s) {
     return n;
 }
 
-// A dfrm's reply: ,inf 0 synchronous, 1 asynchronous, as Apple's.
-void answerRequest(Session *s, uint64_t request, int32_t error, bool async) {
+// A dfrm's reply: ,inf 0 synchronous (or error), 1 asynchronous, as Apple's.
+bool answerRequest(Session *s, uint64_t request, int32_t error, bool async) {
     uint8_t buffer[128];
     Writer w(buffer, sizeof buffer);
     w.header(cc("dfrm"), FlagReply, s->uuid, request);
     w.s32(cc(",err"), error);
-    w.u32(cc(",inf"), async ? 1 : 0);
-    sendToGuest(s->client, w, buffer);
+    w.u32(cc(",inf"), (!error && async) ? 1 : 0);
+    return sendToGuest(s->client, w, buffer);
+}
+
+// Promote a queued async input only AFTER its dfrm FlagReply has been enqueued into IOSharedDataQueue,
+// guaranteeing workerMain can never emit Demt(frame) ahead of dfrm FlagReply(frame).
+__attribute__((noinline)) void activateAsyncFrame(Session *s, int64_t frame, bool ok) {
+    bool found = false;
+    IOLockLock(s->lock);
+    for (unsigned i = s->inputTail; i != s->inputHead; ++i) {
+        Session::Input &in = s->inputs[i % MaxInputs];
+        if (in.frame == frame && in.state == 0) {
+            in.state = ok ? 1 : 2;
+            found = true;
+            if (ok) {
+                ++s->pendingFrames;
+                ++s->statIn;
+                if (s->outstandingCount < MaxInputs) s->outstanding[s->outstandingCount++] = frame;
+            }
+            break;
+        }
+    }
+    IOLockUnlock(s->lock);
+    if (ok) {
+        vt_host_frames_in = vt_host_frames_in + 1;
+        if (found) IOLockWakeup(s->lock, &s->events, false);
+        else handOverDropped(s, frame, false);
+    }
 }
 
 void releaseAsync(Session *s, int32_t error = 0, bool all = false);
@@ -1260,22 +1286,25 @@ void answerFrame(Session *s, int64_t frame, int32_t error, uint64_t demt = 0) {
 void releaseAsync(Session *s, int32_t error, bool all) {
     for (;;) {
         uint64_t request = 0;
+        int64_t frame = 0;
         bool found = false;
         IOLockLock(s->lock);
-        if (all || asyncOut(s) <= AsyncInFlight) {
+        if (all || asyncOut(s) < AsyncInFlight) {
             unsigned oldest = s->syncReplyCount;
             for (unsigned i = 0; i < s->syncReplyCount; ++i)
                 if (s->syncReplies[i].async && (oldest == s->syncReplyCount || s->syncReplies[i].request < s->syncReplies[oldest].request))
                     oldest = i;
             if (oldest < s->syncReplyCount) {
                 request = s->syncReplies[oldest].request;
+                frame = s->syncReplies[oldest].frame;
                 s->syncReplies[oldest] = s->syncReplies[--s->syncReplyCount];
                 found = true;
             }
         }
         IOLockUnlock(s->lock);
         if (!found) return;
-        answerRequest(s, request, error, true);
+        const bool sent = answerRequest(s, request, error, true);
+        activateAsyncFrame(s, frame, !error && sent);
     }
 }
 
@@ -1398,6 +1427,15 @@ unsigned keptLayer(const Session *s) {
 // The oldest kept frame into a free OUTPUT buffer, if both exist (the lock held, and released while the buffer is filled).
 __attribute__((noinline)) bool feedInput(Session *s) {
     if (s->inputHead == s->inputTail || s->draining) return false;   // after a drain's LAST (endDrain)
+    const uint8_t st = s->inputs[s->inputTail % MaxInputs].state;
+    if (st == 0) return false;   // dfrm FlagReply not sent yet
+    if (st == 2) {
+        const Session::Input input = s->inputs[s->inputTail++ % MaxInputs];
+        IOLockUnlock(s->lock);
+        IOFree(input.bytes, input.capacity);
+        IOLockLock(s->lock);
+        return true;
+    }
     // A frame to skip needs no OUTPUT buffer: one waiting for one would hold the 7 in 8 behind it that never go to the device.
     if (s->inputs[s->inputTail % MaxInputs].tid > keptLayer(s)) {
         const Session::Input input = s->inputs[s->inputTail++ % MaxInputs];
@@ -2937,7 +2975,7 @@ void replayInputs(Session *s) {
         memcpy(bytes, s->parameterSets, prefix);
         memcpy(bytes + prefix, saved.bytes, saved.size);
         s->parametersSent = true;
-        s->inputs[s->inputHead++ % MaxInputs] = {saved.frame, bytes, prefix + saved.size, prefix + saved.size, saved.ptsUs, saved.tid};
+        s->inputs[s->inputHead++ % MaxInputs] = {saved.frame, bytes, prefix + saved.size, prefix + saved.size, saved.ptsUs, saved.tid, 1};
     }
 }
 
@@ -3185,7 +3223,7 @@ bool syncSample(const Session *s, const uint8_t *p, const uint8_t *end) {
 }
 
 // dfrm: the frame's NAL units as Annex B, kept for the worker (selector 3 never waits for an OUTPUT buffer).
-int queueFrame(Session *s, const uint8_t *m, uint32_t n);
+int queueFrame(Session *s, const uint8_t *m, uint32_t n, bool deferReady);
 
 // A dfrm: a synchronous one, in decode order, answered after its frame's Demt (answerFrame: Deferred); otherwise answered by the
 // caller with what queueFrame says, at once.
@@ -3198,7 +3236,7 @@ int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t reques
     const bool deferred = sync && s->decodeOrder && s->syncReplyCount < MaxSyncReplies;
     if (deferred) s->syncReplies[s->syncReplyCount++] = {frame, request, 0, false};
     IOLockUnlock(s->lock);
-    const int error = queueFrame(s, m, n);
+    const int error = queueFrame(s, m, n, !sync);
     if (error == DroppedInline) {
         if (deferred) {
             handOverDropped(s, frame, false);
@@ -3209,7 +3247,7 @@ int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t reques
     if (!deferred && !sync && !error) {
         // Asynchronous: answered once fewer than AsyncInFlight of the session's frames are out.
         IOLockLock(s->lock);
-        const bool held = s->decodeOrder && asyncOut(s) > AsyncInFlight && s->syncReplyCount < MaxSyncReplies;
+        const bool held = s->decodeOrder && asyncOut(s) >= AsyncInFlight && s->syncReplyCount < MaxSyncReplies;
         if (held) s->syncReplies[s->syncReplyCount++] = {frame, request, 0, true};
         IOLockUnlock(s->lock);
         if (!held) return 0;
@@ -3221,7 +3259,7 @@ int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t reques
     return Deferred;
 }
 
-int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
+int queueFrame(Session *s, const uint8_t *m, uint32_t n, bool deferReady) {
     IOLockLock(s->lock);   // the worker's idle close reads them
     s->lastInputAt = mach_absolute_time();
     s->finished = false;
@@ -3351,13 +3389,17 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
             clearReplay(s);
         }
     }
-    s->inputs[s->inputHead++ % MaxInputs] = {frame, bytes, at, capacity, ptsUs, tid};
-    ++s->pendingFrames;
-    ++s->statIn;
-    if (s->outstandingCount < MaxInputs) s->outstanding[s->outstandingCount++] = frame;
+    s->inputs[s->inputHead++ % MaxInputs] = {frame, bytes, at, capacity, ptsUs, tid, uint8_t(deferReady ? 0 : 1)};
+    if (!deferReady) {
+        ++s->pendingFrames;
+        ++s->statIn;
+        if (s->outstandingCount < MaxInputs) s->outstanding[s->outstandingCount++] = frame;
+    }
     IOLockUnlock(s->lock);
-    IOLockWakeup(s->lock, &s->events, false);
-    vt_host_frames_in = vt_host_frames_in + 1;
+    if (!deferReady) {
+        IOLockWakeup(s->lock, &s->events, false);
+        vt_host_frames_in = vt_host_frames_in + 1;
+    }
     return 0;
 }
 
@@ -3651,11 +3693,15 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         w.header(h.type, FlagReply, h.uuid, h.request);
         w.s32(cc(",err"), replyErr);
         w.u32(cc(",inf"), (!replyErr && !sync) ? 1 : 0);
-        sendToGuest(c, w, buffer);
+        const bool sent = sendToGuest(c, w, buffer);
         if (droppedInline && s) {
             int64_t frame = 0;
             paramS64(m, n, cc(",frm"), frame);
             handOverDropped(s, frame, false);
+        } else if (!replyErr && !sync && s) {
+            int64_t frame = 0;
+            paramS64(m, n, cc(",frm"), frame);
+            activateAsyncFrame(s, frame, sent);
         }
         break;
     }

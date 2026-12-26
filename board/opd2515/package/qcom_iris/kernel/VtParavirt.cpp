@@ -271,7 +271,7 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport,
         // selector 4 (queue drained) or clientClose(), and bounded at 200ms with 2ms polls so a
         // wedged guest can never deadlock the host.
         AbsoluteTime deadline;
-        clock_interval_to_deadline(200, kMillisecondScale, &deadline);
+        clock_interval_to_deadline(500, kMillisecondScale, &deadline);
         while (!sent && self->queue && !self->closing && mach_absolute_time() < deadline) {
             AbsoluteTime step;
             clock_interval_to_deadline(2, kMillisecondScale, &step);
