@@ -14,7 +14,7 @@ constexpr unsigned MaxInputs = 4096;
 constexpr unsigned MaxSyncReplies = 8;
 constexpr unsigned MaxFinishRequests = 16;
 constexpr unsigned MaxInvalidateRequests = 8;
-constexpr unsigned MaxSentDemts = 64;
+constexpr unsigned MaxSentDemts = 128;
 constexpr unsigned AsyncInFlight = 3;
 
 enum InputState : uint8_t {
@@ -48,16 +48,31 @@ struct SentDemt {
     uint64_t at = 0;
 };
 
-// Prunes expired async Demt entries and returns active un-ACKed Demt + outstanding count.
+struct OutstandingEntry {
+    int64_t frame = 0;
+    bool isAsync = false;
+};
+
+// Prunes expired async Demt entries and returns active un-ACKed Demt + async outstanding count.
 // Must be called with the session lock held.
-inline unsigned countAsyncOut(unsigned outstandingCount, SentDemt *sentDemts, unsigned &sentDemtCount,
+inline unsigned countAsyncOut(unsigned asyncOutstandingCount, SentDemt *sentDemts, unsigned &sentDemtCount,
                               uint64_t now, uint64_t maxAgeTicks) {
-    unsigned n = outstandingCount;
+    unsigned n = asyncOutstandingCount;
     for (unsigned i = 0; i < sentDemtCount;) {
         if (now - sentDemts[i].at >= maxAgeTicks) sentDemts[i] = sentDemts[--sentDemtCount];
         else { ++n; ++i; }
     }
     return n;
+}
+
+inline void recordSentDemt(SentDemt *sentDemts, unsigned &sentDemtCount, uint64_t request, uint64_t now, uint64_t maxAgeTicks) {
+    if (sentDemtCount >= MaxSentDemts) {
+        for (unsigned i = 0; i < sentDemtCount;) {
+            if (now - sentDemts[i].at >= maxAgeTicks) sentDemts[i] = sentDemts[--sentDemtCount];
+            else ++i;
+        }
+    }
+    if (sentDemtCount < MaxSentDemts) sentDemts[sentDemtCount++] = {request, now};
 }
 
 // FIFO admission queue for decoder inputs enforcing strict ordering between async held frames
@@ -70,8 +85,9 @@ struct DecodeFifo {
     uint32_t pendingFrames = 0;
     uint32_t asyncReplyingCount = 0;
     uint32_t heldCount = 0;
-    int64_t outstanding[Cap] = {};
+    OutstandingEntry outstanding[Cap] = {};
     unsigned outstandingCount = 0;
+    uint32_t asyncOutstandingCount = 0;
 
     bool empty() const { return head == tail; }
     unsigned queuedCount() const { return head - tail; }
@@ -115,7 +131,7 @@ struct DecodeFifo {
         return hold;
     }
 
-    bool pushImmediate(const InputSlot &in, bool countsPending) {
+    bool pushImmediate(const InputSlot &in, bool countsPending, bool isAsync = false) {
         if (queuedCount() >= Cap) return false;
         InputSlot s = in;
         s.state = InputReady;
@@ -124,7 +140,8 @@ struct DecodeFifo {
         if (countsPending) {
             if (outstandingCount >= Cap) return false;
             ++pendingFrames;
-            outstanding[outstandingCount++] = s.frame;
+            outstanding[outstandingCount++] = {s.frame, isAsync};
+            if (isAsync) ++asyncOutstandingCount;
         }
         slots[head++ % Cap] = s;
         return true;
@@ -162,7 +179,10 @@ struct DecodeFifo {
                     s.countsPending = true;
                     ++pendingFrames;
                     outIncrementStatIn = true;
-                    if (outstandingCount < Cap) outstanding[outstandingCount++] = s.frame;
+                    if (outstandingCount < Cap) {
+                        outstanding[outstandingCount++] = {s.frame, true};
+                        ++asyncOutstandingCount;
+                    }
                 } else {
                     s.state = InputCanceled;
                 }
@@ -173,14 +193,40 @@ struct DecodeFifo {
         return false;
     }
 
+    void eraseOutstandingAt(unsigned i) {
+        if (i >= outstandingCount) return;
+        if (outstanding[i].isAsync && asyncOutstandingCount) --asyncOutstandingCount;
+        outstanding[i] = outstanding[--outstandingCount];
+    }
+
+    bool popOutstanding(int64_t &outFrame) {
+        if (!outstandingCount) return false;
+        const OutstandingEntry &back = outstanding[--outstandingCount];
+        if (back.isAsync && asyncOutstandingCount) --asyncOutstandingCount;
+        outFrame = back.frame;
+        return true;
+    }
+
     bool eraseOutstanding(int64_t frame) {
         for (unsigned i = 0; i < outstandingCount; ++i) {
-            if (outstanding[i] == frame) {
-                outstanding[i] = outstanding[--outstandingCount];
+            if (outstanding[i].frame == frame) {
+                eraseOutstandingAt(i);
                 return true;
             }
         }
         return false;
+    }
+
+    bool hasOutstanding(int64_t frame) const {
+        for (unsigned i = 0; i < outstandingCount; ++i) {
+            if (outstanding[i].frame == frame) return true;
+        }
+        return false;
+    }
+
+    void clearOutstanding() {
+        outstandingCount = 0;
+        asyncOutstandingCount = 0;
     }
 
     bool hasFrameInQueue(int64_t frame) const {
@@ -231,7 +277,31 @@ enum class SessionPhase : uint8_t {
     Closing = 1,       // Evicting/idling down device before IdleClosed
     IdleClosed = 2,    // Device closed, resync/replay ready on next sync sample
     Invalidating = 3,  // Terminal dinv phase: reject new frames, drain ACKs, close, reply
+    Invalidated = 4,   // Invalidation completed; refuse late dfrm/resume until fresh dsta
 };
+
+inline bool isInvalidatedPhase(SessionPhase ph) {
+    return ph == SessionPhase::Invalidating || ph == SessionPhase::Invalidated;
+}
+
+// Explicit finish/drain state evaluation shared across decoder and encoder finish handlers (P0-5 / #T4).
+// Keeps waiting while hardware drain is still active (even after the last frame buffer arrives,
+// ahead of EventEos/BufFlagLast) until the deadline expires.
+enum class FinishPollResult : uint8_t {
+    Wait = 0,
+    ExtendDeadline = 1,
+    CompleteClean = 2,
+    TimedOut = 3,
+};
+
+inline FinishPollResult pollFinishDrain(bool hasPendingOrQueued, uint32_t remainingCount, uint32_t pendingAtDeadline,
+                                        bool draining, bool beforeDeadline) {
+    const bool waiting = hasPendingOrQueued || draining;
+    if (!waiting) return FinishPollResult::CompleteClean;
+    if (remainingCount < pendingAtDeadline) return FinishPollResult::ExtendDeadline;
+    if (beforeDeadline) return FinishPollResult::Wait;
+    return FinishPollResult::TimedOut;
+}
 
 // Explicit drain action chosen on dfin/idle timeout (P0-5): never issue DecCmdStart blindly
 // unless firmware actually delivered LAST/EOS (SubDrainLast). Timed-out drains must recover

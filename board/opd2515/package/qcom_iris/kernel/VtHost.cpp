@@ -510,7 +510,8 @@ struct Session {
     bool evict = false, resync = false;
     uint64_t evictDrainUntil = 0;   // evicted with frames inside the codec: drained first, till then (evictNow)
     bool idleDrained = false;   // drained for having been given nothing for IdleDrainMs, since the last frame given
-    bool deviceClosing = false;   // wakeup token shared with SessionPhase::Closing
+    bool drainTimedOut = false; // last drain timed out without LAST/EOS; evict immediately without re-draining
+    bool deviceClosing = false; // wakeup token shared with SessionPhase::Closing
     bool decodeOrder = false;
     // Synchronous dfrms awaiting Demt ACK before dfrm FlagReply.
     vthost::SyncReply syncReplies[MaxSyncReplies];
@@ -558,6 +559,8 @@ struct Session {
         bool ready;
         bool fed;
         bool forceKeyFrame;
+        bool dpbEnabled;
+        uint32_t dpbMax;
         DpbFrameOpts dpbOpts;
     } frames[64];
     unsigned frameHead = 0, frameTail = 0;
@@ -1401,8 +1404,7 @@ void forgetFrame(Session *s, int64_t frame) {
 // session fell behind or let its device session go) may still come out of the device, and must not be handed over twice.
 bool isOutstanding(Session *s, int64_t frame) {
     IOLockLock(s->lock);
-    bool found = false;
-    for (unsigned i = 0; i < s->fifo.outstandingCount && !found; ++i) found = s->fifo.outstanding[i] == frame;
+    const bool found = s->fifo.hasOutstanding(frame);
     IOLockUnlock(s->lock);
     return found;
 }
@@ -1417,7 +1419,7 @@ bool isOutstanding(Session *s, int64_t frame) {
 unsigned asyncOut(Session *s) {
     uint64_t limit;
     nanoseconds_to_absolutetime(uint64_t(AsyncDemtMs) * 1000000, &limit);
-    return vthost::countAsyncOut(s->fifo.outstandingCount, s->sentDemts, s->sentDemtCount, mach_absolute_time(), limit);
+    return vthost::countAsyncOut(s->fifo.asyncOutstandingCount, s->sentDemts, s->sentDemtCount, mach_absolute_time(), limit);
 }
 
 // A dfrm's reply: ,inf 0 synchronous (or error), 1 asynchronous, as Apple's.
@@ -1444,7 +1446,7 @@ __attribute__((noinline)) void activateAsyncFrameByRequest(Session *s, uint64_t 
     if (ok && !found) handOverDropped(s, frame, false);
 }
 
-bool releaseAsync(Session *s, int32_t error = 0, bool all = false, bool allowNonRunning = false);
+bool releaseAsync(Session *s, int32_t error = 0, bool all = false, bool allowNonRunning = false, uint64_t deadline = 0);
 
 // Whether `frame` is a synchronous dfrm's, still unanswered.
 bool syncFrame(Session *s, int64_t frame) {
@@ -1457,7 +1459,7 @@ bool syncFrame(Session *s, int64_t frame) {
 
 // The dfrm's reply for `frame`, if it is a synchronous one still unanswered (,inf 0, as Apple's); with `demt`, the one whose
 // Demt that is (its answer come).
-void answerFrame(Session *s, int64_t frame, int32_t error, uint64_t demt = 0) {
+bool answerFrame(Session *s, int64_t frame, int32_t error, uint64_t demt = 0) {
     uint64_t request = 0;
     bool found = false;
     IOLockLock(s->lock);
@@ -1468,37 +1470,45 @@ void answerFrame(Session *s, int64_t frame, int32_t error, uint64_t demt = 0) {
             found = true;
         }
     IOLockUnlock(s->lock);
-    if (found) answerRequest(s, request, error, false);
+    return found ? answerRequest(s, request, error, false) : true;
 }
 
 // Reserve and release queued held asynchronous dfrms in strict FIFO order while fewer than AsyncInFlight are out.
-__attribute__((noinline)) bool releaseAsync(Session *s, int32_t error, bool all, bool allowNonRunning) {
+__attribute__((noinline)) bool releaseAsync(Session *s, int32_t error, bool all, bool allowNonRunning, uint64_t deadline) {
     bool released = false;
     for (;;) {
         uint64_t request = 0;
         int64_t frame = 0;
         bool reserved = false;
         IOLockLock(s->lock);
-        if ((allowNonRunning || s->phase == vthost::SessionPhase::Running) && !s->stopping)
+        if ((!deadline || mach_absolute_time() < deadline) &&
+            (allowNonRunning || s->phase == vthost::SessionPhase::Running) && !s->stopping)
             reserved = s->fifo.reserveNextHeld(asyncOut(s), all, request, frame);
         IOLockUnlock(s->lock);
         if (!reserved) return released;
         released = true;
         const bool sent = answerRequest(s, request, error, true);
         activateAsyncFrameByRequest(s, request, frame, !error && sent);
+        if (!sent && deadline) return released;
     }
 }
 
 // Every dfrm still held or awaiting sync reply, answered (when closing or terminating the session).
-void answerAllFrames(Session *s, int32_t error) {
-    (void)releaseAsync(s, error, true, true);
+void answerAllFrames(Session *s, int32_t error, uint64_t deadline = 0) {
+    (void)releaseAsync(s, error, true, true, deadline);
     for (;;) {
         IOLockLock(s->lock);
+        if (deadline && mach_absolute_time() >= deadline) s->syncReplyCount = 0;
         const bool any = s->syncReplyCount != 0;
         const int64_t frame = any ? s->syncReplies[0].frame : 0;
         IOLockUnlock(s->lock);
         if (!any) return;
-        answerFrame(s, frame, error);
+        if (!answerFrame(s, frame, error) && deadline) {
+            IOLockLock(s->lock);
+            s->syncReplyCount = 0;
+            IOLockUnlock(s->lock);
+            return;
+        }
     }
 }
 
@@ -1515,8 +1525,10 @@ void forgetDemt(Session *s, uint64_t request) {
 // otherwise sent and not waited for (see emitFrame). Whether it went.
 bool sendDemt(Session *s, Writer &e, const uint8_t *message, uint64_t request, int64_t frame, bool sync, bool wait) {
     if (!sync) {
+        uint64_t limit = 0;
+        nanoseconds_to_absolutetime(uint64_t(AsyncDemtMs) * 1000000, &limit);
         IOLockLock(s->lock);
-        if (s->decodeOrder && s->sentDemtCount < MaxSentDemts) s->sentDemts[s->sentDemtCount++] = {request, mach_absolute_time()};
+        vthost::recordSentDemt(s->sentDemts, s->sentDemtCount, request, mach_absolute_time(), limit);
         const bool canRelease = s->phase == vthost::SessionPhase::Running;
         IOLockUnlock(s->lock);
         const bool sent = sendToGuest(s->client, e, message);
@@ -1529,8 +1541,13 @@ bool sendDemt(Session *s, Writer &e, const uint8_t *message, uint64_t request, i
         if (s->syncReplies[i].frame == frame) s->syncReplies[i].demt = request;
     IOLockUnlock(s->lock);
     const bool sent = wait ? hostRequest(s, e, message, request) : sendToGuest(s->client, e, message);
-    if (sent == wait) {
+    if (!sent && !wait) {
         answerFrame(s, frame, 0);
+    } else if (wait && sent) {
+        IOLockLock(s->lock);
+        const int32_t repErr = s->replyError;
+        IOLockUnlock(s->lock);
+        answerFrame(s, frame, repErr);
     } else if (wait) {
         IOLockLock(s->lock);
         const bool timedOutAlive = !s->replied && !s->replyAborted;
@@ -1563,10 +1580,11 @@ __attribute__((noinline)) void handOverDropped(Session *s, int64_t frame, bool w
 // The frames that never came out: each handed over as dropped.
 __attribute__((noinline)) void dropOutstanding(Session *s, bool waitForGuest = false) {
     for (;;) {
+        int64_t frame = 0;
         IOLockLock(s->lock);
-        if (!s->fifo.outstandingCount) { IOLockUnlock(s->lock); return; }
-        const int64_t frame = s->fifo.outstanding[--s->fifo.outstandingCount];
+        const bool hasOne = s->fifo.popOutstanding(frame);
         IOLockUnlock(s->lock);
+        if (!hasOne) return;
         const bool sync = syncFrame(s, frame);
         uint8_t message[160];
         const uint64_t request = __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED);
@@ -1604,10 +1622,12 @@ unsigned discardInputs(Session *s) {
     return n;
 }
 
-// Answer every request currently queued in s->finishQueue cleanly (the lock held on entry and exit).
+// Answer only the finish requests currently snapshotted in s->finishQueue (so requests
+// arriving while s->lock is released wait for their own frame batch).
 __attribute__((noinline)) void settleFinishQueue(Session *s, uint32_t kind, int32_t err = 0) {
+    unsigned batch = s->finishQueue.count;
     uint64_t req = 0;
-    while (s->finishQueue.pop(req)) {
+    while (batch-- && s->finishQueue.pop(req)) {
         Header h;
         h.type = kind;
         memcpy(h.uuid, s->uuid, 16);
@@ -1654,6 +1674,7 @@ __attribute__((noinline)) bool feedInput(Session *s) {
     // A frame to skip needs no OUTPUT buffer: one waiting for one would hold the 7 in 8 behind it that never go to the device.
     if (tail->tid > keptLayer(s)) {
         const vthost::InputSlot input = s->fifo.popTail();
+        s->idleDrained = false;
         const bool wasOutstanding = input.countsPending && s->fifo.eraseOutstanding(input.frame);
         if (wasOutstanding && s->fifo.pendingFrames) --s->fifo.pendingFrames;
         const bool first = wasOutstanding && !s->skipLogged;
@@ -1673,6 +1694,7 @@ __attribute__((noinline)) bool feedInput(Session *s) {
     for (unsigned i = 0; i < OutputBuffers; ++i) if (!s->output[i].queued) { index = i; break; }
     if (index == OutputBuffers) return false;
     const vthost::InputSlot input = s->fifo.popTail();
+    s->idleDrained = false;
     s->frameTimes[uint64_t(input.frame) % FrameTimes] = {input.frame, input.ptsUs};
     s->output[index].queued = true;
     IOLockUnlock(s->lock);
@@ -1717,20 +1739,22 @@ __attribute__((noinline)) void answerFinish(Session *s) {
         if (r) { failed(55, r); s->draining = false; }
         return;
     }
-    const bool hasWork = s->fifo.pendingFrames || !s->fifo.empty();
-    if (hasWork && mach_absolute_time() < s->finishDeadline) return;
-    if (s->fifo.pendingFrames && s->fifo.pendingFrames < s->pendingAtDeadline) {
+    const vthost::FinishPollResult poll = vthost::pollFinishDrain(
+        s->fifo.pendingFrames || !s->fifo.empty(), s->fifo.pendingFrames, s->pendingAtDeadline,
+        s->draining, mach_absolute_time() < s->finishDeadline);
+    if (poll == vthost::FinishPollResult::ExtendDeadline) {
         s->pendingAtDeadline = s->fifo.pendingFrames;
         clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
         return;
     }
+    if (poll == vthost::FinishPollResult::Wait) return;
     if (s->fifo.asyncReplyingCount || s->fifo.hasHeld()) {
         AbsoluteTime repDeadline;
         clock_interval_to_deadline(FinishMs, kMillisecondScale, &repDeadline);
         waitReplyingIdle(s, repDeadline);
         if (s->fifo.hasHeld()) {
             IOLockUnlock(s->lock);
-            (void)releaseAsync(s, 0, true, true);
+            (void)releaseAsync(s, 0, true, true, repDeadline);
             IOLockLock(s->lock);
             waitReplyingIdle(s, repDeadline);
         }
@@ -1749,6 +1773,7 @@ __attribute__((noinline)) void answerFinish(Session *s) {
         s->draining = false;
         s->idleDrainDeadline = 0;
         failed(59, -1);
+        s->drainTimedOut = true;
         s->evict = true;
         s->evictDrainUntil = 0;
     }
@@ -1762,14 +1787,15 @@ __attribute__((noinline)) void endDrain(Session *s) {
     const bool draining = s->draining;
     s->draining = false;
     s->idleDrainDeadline = 0;
+    if (!s->fifo.empty()) s->idleDrained = false;
     if (draining) {
         for (;;) {
             int64_t gone[16];
             unsigned goneCount = 0;
             for (unsigned i = 0; i < s->fifo.outstandingCount && goneCount < 16;) {
-                if (s->fifo.hasFrameInQueue(s->fifo.outstanding[i])) { ++i; continue; }
-                gone[goneCount++] = s->fifo.outstanding[i];
-                s->fifo.outstanding[i] = s->fifo.outstanding[--s->fifo.outstandingCount];
+                if (s->fifo.hasFrameInQueue(s->fifo.outstanding[i].frame)) { ++i; continue; }
+                gone[goneCount++] = s->fifo.outstanding[i].frame;
+                s->fifo.eraseOutstandingAt(i);
             }
             if (!goneCount) break;
             IOLockUnlock(s->lock);
@@ -1810,7 +1836,7 @@ void logEnd(Session *s, const char *why) {
 // frames out, for EvictDrainMs at most. In decode order (decodeOrder) nothing is kept back: at once.
 bool evictNow(Session *s) {
     if (!s->evict) return false;
-    if (s->decodeOrder) return true;
+    if (s->drainTimedOut || s->decodeOrder) return true;
     if (!s->fifo.pendingFrames || !s->fifo.empty() || !s->captureStreaming) return true;
     if (!s->evictDrainUntil) {
         uint64_t wait;
@@ -1845,15 +1871,17 @@ __attribute__((noinline)) void settleInvalidation(Session *s, int32_t &outStatus
     s->evictDrainUntil = 0;
     s->draining = false;
     s->idleDrainDeadline = 0;
+    s->drainTimedOut = false;
 
     waitReplyingIdle(s, invDeadline);
-    if (s->fifo.hasHeld()) {
+    if (s->fifo.hasHeld() && mach_absolute_time() < invDeadline) {
         IOLockUnlock(s->lock);
-        (void)releaseAsync(s, 0, true, true);
+        (void)releaseAsync(s, 0, true, true, invDeadline);
         IOLockLock(s->lock);
         waitReplyingIdle(s, invDeadline);
     }
 
+    const bool heldTimedOut = s->fifo.hasHeld() || s->fifo.asyncReplyingCount > 0;
     discardInputs(s);
     s->fifo.pendingFrames = 0;
 
@@ -1862,7 +1890,8 @@ __attribute__((noinline)) void settleInvalidation(Session *s, int32_t &outStatus
         if (mach_absolute_time() >= invDeadline) break;
         while (!s->stopping && s->fifo.outstandingCount > 0 && s->sentDemtCount < MaxSentDemts &&
                mach_absolute_time() < invDeadline) {
-            const int64_t frame = s->fifo.outstanding[--s->fifo.outstandingCount];
+            int64_t frame = 0;
+            if (!s->fifo.popOutstanding(frame)) break;
             bool sync = false;
             for (unsigned i = 0; i < s->syncReplyCount; ++i) {
                 if (s->syncReplies[i].frame == frame) { sync = true; break; }
@@ -1873,7 +1902,7 @@ __attribute__((noinline)) void settleInvalidation(Session *s, int32_t &outStatus
                     if (s->syncReplies[i].frame == frame) { s->syncReplies[i].demt = req; break; }
                 }
             }
-            if (s->sentDemtCount < MaxSentDemts) s->sentDemts[s->sentDemtCount++] = {req, mach_absolute_time()};
+            if (!sync && s->sentDemtCount < MaxSentDemts) s->sentDemts[s->sentDemtCount++] = {req, mach_absolute_time()};
             IOLockUnlock(s->lock);
             uint8_t msg[160];
             Writer e(msg, sizeof msg);
@@ -1897,21 +1926,22 @@ __attribute__((noinline)) void settleInvalidation(Session *s, int32_t &outStatus
         }
     }
 
-    if (!s->stopping && (sendFailed || s->fifo.outstandingCount > 0 || s->sentDemtCount > 0 || s->syncReplyCount > 0)) {
-        failed(32, int32_t(s->fifo.outstandingCount + s->sentDemtCount));
+    if (!s->stopping && (heldTimedOut || sendFailed || s->fifo.outstandingCount > 0 || s->sentDemtCount > 0 || s->syncReplyCount > 0)) {
+        failed(32, int32_t(s->fifo.outstandingCount + s->sentDemtCount + s->syncReplyCount));
         outStatus = -12903;
     }
 
     IOLockUnlock(s->lock);
-    answerAllFrames(s, -12903);
+    answerAllFrames(s, -12903, invDeadline);
     closeDevice(s);
     IOLockLock(s->lock);
-    s->fifo.outstandingCount = 0;
+    s->fifo.clearOutstanding();
     s->fifo.pendingFrames = 0;
     s->sentDemtCount = 0;
     s->decodeOrder = false;
     s->resync = s->evict = s->finished = false;
     s->deviceClosing = false;
+    s->phase = vthost::SessionPhase::Invalidated;
 
     settleFinishQueue(s, cc("dfin"), 0);
     uint64_t invReq = 0;
@@ -1936,13 +1966,14 @@ __attribute__((noinline)) void settleEviction(Session *s, bool evicted) {
     s->evictDrainUntil = 0;
     s->draining = false;
     s->idleDrainDeadline = 0;
+    s->drainTimedOut = false;
 
     AbsoluteTime repDeadline;
     clock_interval_to_deadline(FinishMs, kMillisecondScale, &repDeadline);
     waitReplyingIdle(s, repDeadline);
     if (s->fifo.hasHeld()) {
         IOLockUnlock(s->lock);
-        (void)releaseAsync(s, 0, true, true);
+        (void)releaseAsync(s, 0, true, true, repDeadline);
         IOLockLock(s->lock);
         waitReplyingIdle(s, repDeadline);
     }
@@ -1959,7 +1990,7 @@ __attribute__((noinline)) void settleEviction(Session *s, bool evicted) {
     if (evicted) logEnd(s, "let go");
     closeDevice(s);
     IOLockLock(s->lock);
-    if (s->phase != vthost::SessionPhase::Invalidating && s->invalidateQueue.empty() && !s->stopping) {
+    if (!vthost::isInvalidatedPhase(s->phase) && s->invalidateQueue.empty() && !s->stopping) {
         s->phase = vthost::SessionPhase::IdleClosed;
     }
     s->deviceClosing = false;
@@ -1973,20 +2004,21 @@ void workerMain(void *argument, wait_result_t) {
     for (;;) {
         IOLockLock(s->lock);
         for (;;) {
-            if (s->stopping || s->phase == vthost::SessionPhase::Invalidating || !s->invalidateQueue.empty() ||
+            if (s->stopping || vthost::isInvalidatedPhase(s->phase) || !s->invalidateQueue.empty() ||
                 evictNow(s) || s->eventHead != s->eventTail) break;
-            if (!s->decodeOrder && s->draining && s->idleDrained && s->idleDrainDeadline &&
+            if (!s->decodeOrder && s->draining && s->idleDrainDeadline &&
                 mach_absolute_time() >= s->idleDrainDeadline) {
                 s->draining = false;
                 s->idleDrainDeadline = 0;
                 failed(59, -2);
+                s->drainTimedOut = true;
                 s->evict = true;
                 s->evictDrainUntil = 0;
                 break;
             }
             if (feedInput(s)) continue;
             answerFinish(s);
-            if (s->stopping || s->phase == vthost::SessionPhase::Invalidating || !s->invalidateQueue.empty() ||
+            if (s->stopping || vthost::isInvalidatedPhase(s->phase) || !s->invalidateQueue.empty() ||
                 evictNow(s) || s->eventHead != s->eventTail) break;
             if (s->kept.idleBytes() && idleSince(s->lastInputAt, IdleCloseMs)) {   // paused: only what the slots hold stays wired
                 IOLockUnlock(s->lock);
@@ -2025,12 +2057,12 @@ void workerMain(void *argument, wait_result_t) {
                 IOLockUnlock(s->lock);
                 const bool released = releaseAsync(s);
                 IOLockLock(s->lock);
-                if (s->stopping || s->phase == vthost::SessionPhase::Invalidating || !s->invalidateQueue.empty() ||
+                if (s->stopping || vthost::isInvalidatedPhase(s->phase) || !s->invalidateQueue.empty() ||
                     evictNow(s) || s->eventHead != s->eventTail) break;
                 if (released) continue;
             }
             if (!s->finishQueue.empty() && s->finishDeadline < deadline) deadline = s->finishDeadline;
-            if (s->draining && s->idleDrained && s->idleDrainDeadline && s->idleDrainDeadline < deadline)
+            if (s->draining && s->idleDrainDeadline && s->idleDrainDeadline < deadline)
                 deadline = s->idleDrainDeadline;
             if (s->evictDrainUntil && s->evictDrainUntil < deadline) deadline = s->evictDrainUntil;
             IOLockSleepDeadline(s->lock, &s->events, deadline, THREAD_UNINT);
@@ -2044,6 +2076,7 @@ void workerMain(void *argument, wait_result_t) {
             break;
         }
         if (s->stopping) break;
+        if (s->eventHead == s->eventTail) { IOLockUnlock(s->lock); continue; }
         const Event e = s->events[s->eventTail++ % MaxEvents];
         const uint32_t curGen = s->sessionGen;
         IOLockUnlock(s->lock);
@@ -2111,7 +2144,7 @@ void workerMain(void *argument, wait_result_t) {
                 waitReplyingIdle(s, repDeadline);
                 if (s->fifo.hasHeld()) {
                     IOLockUnlock(s->lock);
-                    (void)releaseAsync(s, 0, true, true);
+                    (void)releaseAsync(s, 0, true, true, repDeadline);
                     IOLockLock(s->lock);
                     waitReplyingIdle(s, repDeadline);
                 }
@@ -2268,13 +2301,11 @@ __attribute__((noinline)) bool buildEncodedSampleBuffer(
 
     AtomOut a(sbuf, capacity);
     const uint32_t top = a.begin(cc("sbuf"));
-    uint8_t pts[24], duration[24], timing[72] = {};
-    cmTimeLittle(f->pts, pts);
-    cmTimeLittle(f->duration, duration);
-    a.leaf(cc("opts"), pts, 24);
-    memcpy(timing, duration, 24);
-    memcpy(timing + 24, pts, 24);
-    memcpy(timing + 48, pts, 24);   // DTS == PTS (no B-frames / no reordering)
+    uint8_t timing[72] = {};
+    cmTimeLittle(f->duration, timing);
+    cmTimeLittle(f->pts, timing + 24);
+    memcpy(timing + 48, timing + 24, 24);   // DTS == PTS (no B-frames / no reordering)
+    a.leaf(cc("opts"), timing + 24, 24);
     a.leaf(cc("stia"), timing, 72);
     a.leaf(cc("sdat"), data, size);
     const uint32_t one = 1;
@@ -2327,20 +2358,9 @@ __attribute__((noinline)) bool buildEncodedSampleBuffer(
 // Eemt: one coded frame (length-prefixed NAL units), or a frame dropped (data/f null).
 __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame *f, int64_t frameId, const uint8_t uuid[16],
                                            const uint8_t *data, uint32_t size, bool key, int32_t error) {
-    uint32_t dpbMaxSnapshot = MaxDpbEntries;
-    bool dpbEnabledSnapshot = false;
-    bool frameDpbWanted = false;
-    uint32_t pixelFormat = 0;
-    if (data && f) {
-        IOLockLock(s->lock);
-        dpbMaxSnapshot = s->encDpbMax;
-        dpbEnabledSnapshot = s->encDpbEnabled;
-        frameDpbWanted = f->dpbOpts.attachDpb || f->dpbOpts.hasSetDpb ||
-                         f->dpbOpts.markAsLtr || f->dpbOpts.replaceLtrFrame >= 0;
-        pixelFormat = f->view.format;
-        IOLockUnlock(s->lock);
-    }
-    const bool dpbActive = dpbEnabledSnapshot || frameDpbWanted;
+    const bool dpbActive = (data && f) ? f->dpbEnabled : false;
+    const uint32_t dpbMaxSnapshot = (data && f) ? f->dpbMax : MaxDpbEntries;
+    const uint32_t pixelFormat = (data && f) ? f->view.format : 0;
     const uint32_t maxEntries = dpbActive ? (dpbMaxSnapshot < 1u ? 1u : (dpbMaxSnapshot > MaxDpbEntries ? MaxDpbEntries : dpbMaxSnapshot)) : 1u;
     const uint32_t capacity = size + 4096u + maxEntries * 3072u;
     uint8_t *sbuf = static_cast<uint8_t *>(IOMalloc(capacity));
@@ -2634,14 +2654,20 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
             s->encQualityMilli = int32_t(q);
         }
     } else if (!strcmp(key, "DPBRequirements")) {
-        s->encDpbEnabled = true;
+        uint32_t dpbMaxVal = 0;
+        bool hasMax = false;
         bp.forEachDict(valIdx, [&](const char *dk, uint64_t dv) {
             int64_t nf = 0;
             if (!strcmp(dk, "NumberOfFrames") && bp.readInt64(dv, nf) && nf > 0) {
                 if (nf > int64_t(MaxDpbEntries)) nf = int64_t(MaxDpbEntries);
-                s->encDpbMax = uint32_t(nf);
+                dpbMaxVal = uint32_t(nf);
+                hasMax = true;
             }
         });
+        IOLockLock(s->lock);
+        s->encDpbEnabled = true;
+        if (hasMax) s->encDpbMax = dpbMaxVal;
+        IOLockUnlock(s->lock);
     }
 }
 
@@ -2653,6 +2679,7 @@ Session::Frame *findFrame(Session *s, int64_t frame) {
 
 // The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 or P010, whose layout x420 has (the lock held, released for the copy).
 __attribute__((noinline)) bool feedFrame(Session *s) {
+    if (s->draining) return false;
     unsigned index = OutputBuffers;
     for (unsigned i = 0; i < OutputBuffers; ++i) if (!s->output[i].queued) { index = i; break; }
     if (index == OutputBuffers) return false;
@@ -2845,13 +2872,22 @@ __attribute__((noinline)) bool answerEncodeFinish(Session *s) {
         if (r) { failed(87, r); s->draining = false; }
         return false;
     }
-    if (pending && mach_absolute_time() < s->finishDeadline) return false;
-    if (pending && remaining < s->pendingAtDeadline) {
+    const vthost::FinishPollResult poll = vthost::pollFinishDrain(
+        pending, remaining, s->pendingAtDeadline, s->draining, mach_absolute_time() < s->finishDeadline);
+    if (poll == vthost::FinishPollResult::ExtendDeadline) {
         s->pendingAtDeadline = remaining;
         clock_interval_to_deadline(2000, kMillisecondScale, &s->finishDeadline);
         return false;
     }
+    if (poll == vthost::FinishPollResult::Wait) return false;
     const bool timedOutDraining = s->draining;
+    if (timedOutDraining) {
+        // Fence new efrm admissions immediately before dropping frames and closing hardware.
+        s->phase = vthost::SessionPhase::Closing;
+        ++s->sessionGen;
+        s->draining = false;
+        failed(88, -1);
+    }
     while (s->frameTail != s->frameHead) {
         const Session::Frame &slot = s->frames[s->frameTail % 64];
         ++s->frameTail;
@@ -2863,10 +2899,6 @@ __attribute__((noinline)) bool answerEncodeFinish(Session *s) {
         emitEncoded(s, nullptr, frameId, uuid, nullptr, 0, false, -12911);
         IOLockLock(s->lock);
     }
-    if (timedOutDraining) {
-        s->draining = false;
-        failed(88, -1);
-    }
     settleFinishQueue(s, cc("ecfr"), 0);
     return timedOutDraining;
 }
@@ -2875,8 +2907,9 @@ void endEncodeDrain(Session *s) {
     IOLockLock(s->lock);
     const bool draining = s->draining;
     s->draining = false;
+    const bool canStart = draining && s->phase == vthost::SessionPhase::Running && !s->stopping;
     IOLockUnlock(s->lock);
-    if (draining) {
+    if (canStart) {
         const int r = encoderCommand(s, EncCmdStart);
         if (r) failed(88, r);
     }
@@ -2899,9 +2932,22 @@ void encoderWorkerMain(void *argument, wait_result_t) {
             IOLockUnlock(s->lock);
             closeDevice(s);
             IOLockLock(s->lock);
+            while (s->frameTail != s->frameHead) {
+                const Session::Frame &slot = s->frames[s->frameTail % 64];
+                ++s->frameTail;
+                if (slot.frame == INT64_MIN) continue;
+                const int64_t frameId = slot.frame;
+                uint8_t uuid[16];
+                memcpy(uuid, slot.uuid, 16);
+                IOLockUnlock(s->lock);
+                emitEncoded(s, nullptr, frameId, uuid, nullptr, 0, false, -12911);
+                IOLockLock(s->lock);
+            }
+            if (!s->stopping && !vthost::isInvalidatedPhase(s->phase)) s->phase = vthost::SessionPhase::IdleClosed;
             break;
         }
         if (s->stopping) break;
+        if (s->eventHead == s->eventTail) { IOLockUnlock(s->lock); continue; }
         const Event e = s->events[s->eventTail++ % MaxEvents];
         const uint32_t curGen = s->sessionGen;
         IOLockUnlock(s->lock);
@@ -3074,7 +3120,7 @@ int settleEncoder(Session *s) {
 
 // efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker after efrm FlagReply.
 __attribute__((noinline)) int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount,
-                                               int64_t &outFrame) {
+                                               int64_t &outFrame, uint8_t outUuid[16]) {
     if (!encoderOffered()) return -12903;
     if (const int r = settleEncoder(s)) return r;
     int64_t frame = 0;
@@ -3082,6 +3128,7 @@ __attribute__((noinline)) int queueEncodeFrame(Session *s, const uint8_t *m, uin
     if (!s->outputStreaming || !surfaceCount || !paramS64(m, n, cc(",frm"), frame) || !param(m, n, cc(",pts"), pts) || pts.size < 24 ||
         !param(m, n, cc(",uui"), uuid) || uuid.size < 16) return -12902;
     outFrame = frame;
+    memcpy(outUuid, uuid.value, 16);
     const bool hasFpr = param(m, n, cc(",fpr"), fpr);
     SurfaceView view;
     bool surface = false;
@@ -3097,7 +3144,10 @@ __attribute__((noinline)) int queueEncodeFrame(Session *s, const uint8_t *m, uin
     IOLockUnlock(s->surfaceLock);
     if (!surface) { failed(97, int32_t(surfaces[0])); return -12902; }
     IOLockLock(s->lock);
-    if (!s->outputStreaming || !s->workerRunning || s->stopping) { IOLockUnlock(s->lock); return -12902; }
+    if (!s->outputStreaming || !s->workerRunning || s->stopping || s->phase != vthost::SessionPhase::Running) {
+        IOLockUnlock(s->lock);
+        return -12902;
+    }
     if (s->frameHead - s->frameTail >= 64) { IOLockUnlock(s->lock); failed(98, 0); return -12911; }
     Session::Frame &f = s->frames[s->frameHead++ % 64];
     f.frame = frame;
@@ -3114,7 +3164,11 @@ __attribute__((noinline)) int queueEncodeFrame(Session *s, const uint8_t *m, uin
         BplistView bp;
         if (bp.init(fpr.value, fpr.size)) parseEncodeFrameOptions(bp, bp.top, f.dpbOpts);
     }
-    if (f.dpbOpts.attachDpb || f.dpbOpts.hasSetDpb || f.dpbOpts.markAsLtr || f.dpbOpts.replaceLtrFrame >= 0) s->encDpbEnabled = true;
+    const bool frameWantsDpb = f.dpbOpts.attachDpb || f.dpbOpts.hasSetDpb ||
+                               f.dpbOpts.markAsLtr || f.dpbOpts.replaceLtrFrame >= 0;
+    if (frameWantsDpb) s->encDpbEnabled = true;
+    f.dpbEnabled = s->encDpbEnabled || frameWantsDpb;
+    f.dpbMax = s->encDpbMax;
     f.forceKeyFrame = f.dpbOpts.forceKeyFrame;
     IOLockUnlock(s->lock);
     return 0;
@@ -3123,7 +3177,8 @@ __attribute__((noinline)) int queueEncodeFrame(Session *s, const uint8_t *m, uin
 __attribute__((noinline)) void handleEncodeFrame(Client *c, Session *s, const Header &h, const uint8_t *m, uint32_t n,
                                                  const uint32_t *surfaces, unsigned surfaceCount) {
     int64_t frame = 0;
-    const int error = s ? queueEncodeFrame(s, m, n, surfaces, surfaceCount, frame) : -12903;
+    uint8_t frameUuid[16] = {};
+    const int error = s ? queueEncodeFrame(s, m, n, surfaces, surfaceCount, frame, frameUuid) : -12903;
     uint8_t buffer[128];
     Writer w(buffer, sizeof buffer);
     w.header(h.type, FlagReply, h.uuid, h.request);
@@ -3131,18 +3186,22 @@ __attribute__((noinline)) void handleEncodeFrame(Client *c, Session *s, const He
     w.u32(cc(",inf"), !error ? 1 : 0);
     const bool sent = sendToGuest(c, w, buffer);
     if (!error && s) {
+        bool dropNow = false;
         IOLockLock(s->lock);
-        if (Session::Frame *f = findFrame(s, frame)) {
-            if (sent) {
-                f->ready = true;
-                __atomic_fetch_add(&vt_host_frames_in, 1u, __ATOMIC_RELAXED);
-            } else {
+        Session::Frame *f = findFrame(s, frame);
+        if (sent && f && s->phase == vthost::SessionPhase::Running && !s->stopping) {
+            f->ready = true;
+            __atomic_fetch_add(&vt_host_frames_in, 1u, __ATOMIC_RELAXED);
+        } else {
+            if (f) {
                 f->frame = INT64_MIN;
                 while (s->frameTail != s->frameHead && s->frames[s->frameTail % 64].frame == INT64_MIN) ++s->frameTail;
             }
+            dropNow = sent;
         }
         IOLockUnlock(s->lock);
-        if (sent) IOLockWakeup(s->lock, &s->events, false);
+        if (dropNow) emitEncoded(s, nullptr, frame, frameUuid, nullptr, 0, false, -12911);
+        else if (sent) IOLockWakeup(s->lock, &s->events, false);
     }
 }
 
@@ -3190,6 +3249,7 @@ void teardown(Session *s) {
     s->evictDrainUntil = 0;
     s->idleDrained = false;
     s->idleDrainDeadline = 0;
+    s->drainTimedOut = false;
     s->draining = false;
     s->eventHead = s->eventTail = 0;
     ++s->sessionGen;
@@ -3199,7 +3259,7 @@ void teardown(Session *s) {
     if (hasOutstanding) dropOutstanding(s);
     IOLockLock(s->lock);
     s->fifo.pendingFrames = 0;
-    s->fifo.outstandingCount = 0;
+    s->fifo.clearOutstanding();
     s->fifo.heldCount = 0;
     s->fifo.asyncReplyingCount = 0;
     s->fifo.head = s->fifo.tail = 0;
@@ -3216,7 +3276,7 @@ void teardown(Session *s) {
             IOLockLock(s->lock);
         }
     }
-    if (s->phase != vthost::SessionPhase::Invalidating) s->phase = vthost::SessionPhase::IdleClosed;
+    if (!vthost::isInvalidatedPhase(s->phase)) s->phase = vthost::SessionPhase::IdleClosed;
     s->frameHead = s->frameTail = 0;
     s->statIn = s->statOut = s->statDropped = 0;
     s->lastOutAt = 0;
@@ -3710,6 +3770,10 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     ++s->sessionGen;
     s->phase = vthost::SessionPhase::Running;
     s->resync = false;
+    s->drainTimedOut = false;
+    s->idleDrained = false;
+    s->idleDrainDeadline = 0;
+    s->draining = false;
     s->eventHead = s->eventTail = 0;
     s->lastInputAt = mach_absolute_time();
     s->fifo.pendingFrames = 0;
@@ -3721,7 +3785,7 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     auto failOpen = [s](int error) {
         closeDevice(s);
         IOLockLock(s->lock);
-        if (s->phase != vthost::SessionPhase::Invalidating) s->phase = vthost::SessionPhase::IdleClosed;
+        if (!vthost::isInvalidatedPhase(s->phase)) s->phase = vthost::SessionPhase::IdleClosed;
         IOLockUnlock(s->lock);
         return error;
     };
@@ -3839,11 +3903,11 @@ constexpr int Deferred = 1;
 constexpr int DroppedInline = 2;
 int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, int64_t frame, bool hasFrame, uint64_t request, bool sync) {
     IOLockLock(s->lock);
-    if (s->phase == vthost::SessionPhase::Invalidating || !s->invalidateQueue.empty() || s->stopping) {
+    if (vthost::isInvalidatedPhase(s->phase) || !s->invalidateQueue.empty() || s->stopping) {
         IOLockUnlock(s->lock);
         return -12903;
     }
-    const bool deferred = sync && s->decodeOrder && s->syncReplyCount < MaxSyncReplies;
+    const bool deferred = sync && hasFrame && s->decodeOrder && s->syncReplyCount < MaxSyncReplies;
     if (deferred) s->syncReplies[s->syncReplyCount++] = {frame, request, 0};
     IOLockUnlock(s->lock);
     bool held = false;
@@ -3882,21 +3946,21 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n, uint64_t request, bool 
     IOLockLock(s->lock);
     while (s->phase == vthost::SessionPhase::Closing && !s->stopping)
         IOLockSleep(s->lock, &s->deviceClosing, THREAD_UNINT);
-    if (s->phase == vthost::SessionPhase::Invalidating || !s->invalidateQueue.empty() || s->stopping) {
+    if (vthost::isInvalidatedPhase(s->phase) || !s->invalidateQueue.empty() || s->stopping) {
         IOLockUnlock(s->lock);
         return -12903;
     }
     uint32_t genSnapshot = s->sessionGen;
     s->lastInputAt = mach_absolute_time();
     s->finished = false;
-    s->idleDrained = false;
+    if (!s->draining) s->idleDrained = false;
     IOLockUnlock(s->lock);
     int64_t frame = 0;
     const bool named = paramS64(m, n, cc(",frm"), frame);
     Param sbf;
     Atom sbuf, sdat;
-    if (!param(m, n, cc(",sbf"), sbf) || !find(sbf.value, sbf.size, cc("sbuf"), sbuf) || !find(sbuf.body, sbuf.size, cc("sdat"), sdat)) {
-        // No sample to read (a piece of it lost, VtPieces.h).
+    if (!named || !param(m, n, cc(",sbf"), sbf) || !find(sbf.value, sbf.size, cc("sbuf"), sbuf) || !find(sbuf.body, sbuf.size, cc("sdat"), sdat)) {
+        // Missing ,frm or damaged/partial sample: refuse cleanly without admitting an un-activatable slot.
         failed(106, int32_t(n));
         return named ? refuseFrame(s, -12902) : -12902;
     }
@@ -3906,7 +3970,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n, uint64_t request, bool 
     IOLockLock(s->lock);
     while (s->phase == vthost::SessionPhase::Closing && !s->stopping)
         IOLockSleep(s->lock, &s->deviceClosing, THREAD_UNINT);
-    if (s->phase == vthost::SessionPhase::Invalidating || !s->invalidateQueue.empty() || s->stopping) {
+    if (vthost::isInvalidatedPhase(s->phase) || !s->invalidateQueue.empty() || s->stopping) {
         IOLockUnlock(s->lock);
         return -12903;
     }
@@ -3923,7 +3987,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n, uint64_t request, bool 
             if (canResume) resumeSession(s);
             IOLockLock(s->lock);
             if (!s->outputStreaming || s->phase != vthost::SessionPhase::Running) {
-                if (s->phase != vthost::SessionPhase::Invalidating && !s->stopping) {
+                if (!vthost::isInvalidatedPhase(s->phase) && !s->stopping) {
                     s->phase = vthost::SessionPhase::IdleClosed;
                     s->resync = true;
                     if (inputAt >= s->resumeAfter) {
@@ -3998,7 +4062,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n, uint64_t request, bool 
         if (step > 0 && step < 1000000) { if (step < s->minStepUs) s->minStepUs = step; ++s->steps; }
     }
     if (ptsUs >= 0) s->lastInputUs = ptsUs;
-    if (s->phase == vthost::SessionPhase::Invalidating || !s->invalidateQueue.empty() || s->stopping) {
+    if (vthost::isInvalidatedPhase(s->phase) || !s->invalidateQueue.empty() || s->stopping) {
         IOLockUnlock(s->lock);
         IOFree(bytes, capacity);
         return -12903;
@@ -4028,7 +4092,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n, uint64_t request, bool 
         IOLockUnlock(s->lock);
         IOLog("vt %u behind (%u): keeps layers 0-%u\n", s->v4l2, waiting, kept);
         IOLockLock(s->lock);
-        if (s->phase == vthost::SessionPhase::Invalidating || !s->invalidateQueue.empty() || s->stopping) {
+        if (vthost::isInvalidatedPhase(s->phase) || !s->invalidateQueue.empty() || s->stopping) {
             IOLockUnlock(s->lock);
             IOFree(bytes, capacity);
             return -12903;
@@ -4063,7 +4127,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n, uint64_t request, bool 
     const vthost::InputSlot slot = {frame, bytes, at, capacity, ptsUs, tid,
                                     vthost::InputWaiting, false, false, request, s->sessionGen};
     if (syncMode) {
-        (void)s->fifo.pushImmediate(slot, true);
+        (void)s->fifo.pushImmediate(slot, true, false);
         ++s->statIn;
     } else {
         outHeld = s->fifo.pushAsync(slot, s->decodeOrder, asyncOut(s));
@@ -4117,8 +4181,10 @@ __attribute__((noinline)) void handleEncodeFinish(Client *c, Session *s, const H
     if (!s) { replyStatus(c, h, 0); return; }
     bool queued = false;
     bool running = false;
+    bool invalidated = false;
     IOLockLock(s->lock);
     running = s->workerRunning;
+    invalidated = vthost::isInvalidatedPhase(s->phase);
     if (running) {
         queued = s->finishQueue.push(h.request);
         if (queued) {
@@ -4131,16 +4197,19 @@ __attribute__((noinline)) void handleEncodeFinish(Client *c, Session *s, const H
     }
     IOLockUnlock(s->lock);
     if (running && queued) IOLockWakeup(s->lock, &s->events, false);
-    else replyStatus(c, h, 0);
+    else if (!running) replyStatus(c, h, invalidated ? -12903 : 0);
+    else { failed(99, 0); replyStatus(c, h, -12911); }
 }
 
 __attribute__((noinline)) void handleDecodeFinish(Client *c, Session *s, const Header &h) {
     if (!s) { replyStatus(c, h, 0); return; }
     bool queued = false;
     bool running = false;
+    bool invalidated = false;
     IOLockLock(s->lock);
     running = s->workerRunning;
-    if (running) {
+    invalidated = vthost::isInvalidatedPhase(s->phase);
+    if (running && !invalidated) {
         queued = s->finishQueue.push(h.request);
         if (queued) {
             clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
@@ -4150,12 +4219,19 @@ __attribute__((noinline)) void handleDecodeFinish(Client *c, Session *s, const H
     IOLockUnlock(s->lock);
     if (running && queued) {
         IOLockWakeup(s->lock, &s->events, false);
+    } else if (running && invalidated) {
+        replyStatus(c, h, -12903);
     } else if (!running) {
-        (void)releaseAsync(s, 0, true, true);
-        dropOutstanding(s);
-        replyStatus(c, h, 0);
+        if (invalidated) {
+            replyStatus(c, h, -12903);
+        } else {
+            (void)releaseAsync(s, 0, true, true);
+            dropOutstanding(s);
+            replyStatus(c, h, 0);
+        }
     } else {
-        replyStatus(c, h, 0);
+        failed(60, 0);
+        replyStatus(c, h, -12911);
     }
 }
 
@@ -4172,6 +4248,9 @@ __attribute__((noinline)) void handleDecodeInvalidate(Client *c, Session *s, con
         s->evict = false;
         s->evictDrainUntil = 0;
         queued = s->invalidateQueue.push(h.request);
+    } else {
+        s->phase = vthost::SessionPhase::Invalidated;
+        s->resync = false;
     }
     IOLockUnlock(s->lock);
     if (running) {
@@ -4182,6 +4261,7 @@ __attribute__((noinline)) void handleDecodeInvalidate(Client *c, Session *s, con
         return;
     }
     teardown(s);
+    forgetStartMessage(s);
     answerAllFrames(s, -12903);
     replyStatus(c, h, 0);
 }
@@ -4300,13 +4380,27 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             if (surface) { s->replySurface = view; memcpy(s->replyUuid, uuid.value, 16); }
             s->replied = true;
         }
+        uint64_t syncReplyReq = 0;
+        bool hasSyncReply = false;
+        if (h.type == cc("Demt")) {
+            for (unsigned i = 0; i < s->sentDemtCount; ++i) {
+                if (s->sentDemts[i].request == h.request) { s->sentDemts[i] = s->sentDemts[--s->sentDemtCount]; break; }
+            }
+            for (unsigned i = 0; i < s->syncReplyCount; ++i) {
+                if (s->syncReplies[i].demt == h.request) {
+                    syncReplyReq = s->syncReplies[i].request;
+                    s->syncReplies[i] = s->syncReplies[--s->syncReplyCount];
+                    hasSyncReply = true;
+                    break;
+                }
+            }
+        }
         const bool isRunning = s->phase == vthost::SessionPhase::Running;
         IOLockUnlock(s->lock);
         IOLockWakeup(s->lock, &s->replied, false);
         if (h.type == cc("Demt")) {
             if (error != 0) failed(33, error);
-            answerFrame(s, 0, error, h.request);
-            forgetDemt(s, h.request);
+            if (hasSyncReply) answerRequest(s, syncReplyReq, error, false);
             if (isRunning) (void)releaseAsync(s);
         }
         IOLockUnlock(c->listLock);

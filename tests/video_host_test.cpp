@@ -1690,7 +1690,7 @@ static void testVtHostStateMachines() {
         SentDemt sentDemts[MaxSentDemts] = {};
         unsigned sentDemtCount = 0;
         const auto asyncOutNow = [&](uint64_t now) {
-            return countAsyncOut(fifo->outstandingCount, sentDemts, sentDemtCount, now, 2000ULL);
+            return countAsyncOut(fifo->asyncOutstandingCount, sentDemts, sentDemtCount, now, 2000ULL);
         };
 
         // Step A: 3 async frames admitted immediately (AsyncInFlight = 3) -> dfrm FlagReply -> activated
@@ -1808,8 +1808,8 @@ static void testVtHostStateMachines() {
         for (;;) {
             unsigned goneCount = 0;
             for (unsigned i = 0; i < fifo->outstandingCount && goneCount < 16;) {
-                if (fifo->hasFrameInQueue(fifo->outstanding[i])) { ++i; continue; }
-                fifo->eraseOutstanding(fifo->outstanding[i]);
+                if (fifo->hasFrameInQueue(fifo->outstanding[i].frame)) { ++i; continue; }
+                fifo->eraseOutstandingAt(i);
                 ++goneCount;
             }
             if (!goneCount) break;
@@ -1871,17 +1871,113 @@ static void testVtHostStateMachines() {
         phase = SessionPhase::Invalidating;
         assert(!canCommitInput(phase, genSnapshot, sessionGen, false, true));
 
-        // Async encode frames A and B carry independent parsed DpbFrameOpts slots
-        struct { vtwire::DpbFrameOpts dpbOpts; } ring[2];
-        ring[0].dpbOpts.attachDpb = true;
-        ring[0].dpbOpts.hasSetDpb = true;
-        ring[0].dpbOpts.setDpbCount = 1;
-        ring[0].dpbOpts.setDpbRefs[0] = {100, 10, 10, 30, 1};
+        // Async encode frames A and B carry independent parsed DpbFrameOpts & DPB-enabled snapshots
+        struct { vtwire::DpbFrameOpts dpbOpts; bool dpbEnabled; uint32_t dpbMax; } ring[2] = {};
+        ring[0].dpbEnabled = false;
+        ring[0].dpbMax = 3u;
+        ring[0].dpbOpts.attachDpb = false;
+        ring[1].dpbEnabled = true;
+        ring[1].dpbMax = 5u;
         ring[1].dpbOpts.markAsLtr = true;
-        ring[1].dpbOpts.hasSetDpb = false;
         ring[1].dpbOpts.replaceLtrFrame = 10;
-        assert(ring[0].dpbOpts.hasSetDpb && ring[0].dpbOpts.setDpbRefs[0].frameNumber == 10u);
-        assert(!ring[1].dpbOpts.hasSetDpb && ring[1].dpbOpts.markAsLtr && ring[1].dpbOpts.replaceLtrFrame == 10);
+        assert(!ring[0].dpbEnabled && ring[0].dpbMax == 3u);
+        assert(ring[1].dpbEnabled && ring[1].dpbMax == 5u && ring[1].dpbOpts.markAsLtr && ring[1].dpbOpts.replaceLtrFrame == 10);
+
+        // Workerless dinv transitions to SessionPhase::Invalidated (never leaves IdleClosed for late resume)
+        SessionPhase termPhase = SessionPhase::IdleClosed;
+        assert(!isInvalidatedPhase(termPhase));
+        termPhase = SessionPhase::Invalidated;
+        assert(isInvalidatedPhase(termPhase));
+    }
+
+    // 7. P0-3 mixed sync + async FIFO regression: 3 synchronous frames queued behind held async frame
+    //    must never exhaust AsyncInFlight credits or deadlock releaseAsync().
+    {
+        auto *fifo = new DecodeFifo<MaxInputs>();
+        SentDemt sentDemts[MaxSentDemts] = {};
+        unsigned sentDemtCount = 0;
+        const auto asyncOutNow = [&](uint64_t now) {
+            return countAsyncOut(fifo->asyncOutstandingCount, sentDemts, sentDemtCount, now, 2000ULL);
+        };
+
+        // Frames 1..3 (async) occupy all 3 AsyncInFlight slots
+        for (int i = 1; i <= 3; ++i) {
+            InputSlot in = {i, nullptr, 64, 64, i * 100, 0, InputWaiting, false, false, uint64_t(100 + i), 1};
+            assert(!fifo->pushAsync(in, true, asyncOutNow(10)));
+            bool incStat = false;
+            assert(fifo->activateByRequest(uint64_t(100 + i), true, incStat) && incStat);
+        }
+        assert(fifo->asyncOutstandingCount == 3u && fifo->outstandingCount == 3u);
+
+        // Frame 4 (async) is held
+        InputSlot f4 = {4, nullptr, 64, 64, 400, 0, InputWaiting, false, false, 104, 1};
+        assert(fifo->pushAsync(f4, true, asyncOutNow(10)));
+        assert(fifo->heldCount == 1u);
+
+        // Frames 5..7 (synchronous!) queue behind held Frame 4
+        for (int i = 5; i <= 7; ++i) {
+            InputSlot s = {i, nullptr, 64, 64, i * 100, 0, InputReady, false, false, uint64_t(100 + i), 1};
+            assert(fifo->pushImmediate(s, true, false));
+        }
+        assert(fifo->outstandingCount == 6u && fifo->asyncOutstandingCount == 3u);
+
+        // Frames 1..3 finish and release async slots; sync frames 5..7 remain in outstanding[] (isAsync=false)
+        assert(fifo->popTail().frame == 1 && fifo->popTail().frame == 2 && fifo->popTail().frame == 3);
+        assert(fifo->eraseOutstanding(1) && fifo->eraseOutstanding(2) && fifo->eraseOutstanding(3));
+        assert(fifo->outstandingCount == 3u && fifo->asyncOutstandingCount == 0u);
+
+        // Critical assertion: Frame 4 MUST be released now even while sync frames 5..7 sit in outstanding[]!
+        uint64_t req4 = 0;
+        int64_t frm4 = 0;
+        assert(fifo->reserveNextHeld(asyncOutNow(20), false, req4, frm4) && req4 == 104 && frm4 == 4);
+        bool incStat = false;
+        assert(fifo->activateByRequest(104, true, incStat) && incStat);
+        assert(fifo->asyncOutstandingCount == 1u && fifo->outstandingCount == 4u && fifo->heldCount == 0u);
+        assert(fifo->popTail().frame == 4 && fifo->popTail().frame == 5 &&
+               fifo->popTail().frame == 6 && fifo->popTail().frame == 7);
+        delete fifo;
+    }
+
+    // 8. P1 / T4a / T4b / Skydive regression: encoder/decoder EOS arriving slightly AFTER final coded frame
+    //    (remaining == 0 while draining == true) must wait until deadline rather than prematurely tripping stage=88!
+    {
+        // While draining=true and last frame just retired (remaining dropped 6 -> 0 before EventEos),
+        // extend deadline cleanly for EventEos instead of returning TimedOut.
+        assert(pollFinishDrain(false, 0u, 6u, true, true) == FinishPollResult::ExtendDeadline);
+        assert(pollFinishDrain(false, 0u, 6u, true, false) == FinishPollResult::ExtendDeadline);
+        // Subsequent poll before finishDeadline waits cleanly for EventEos
+        assert(pollFinishDrain(false, 0u, 0u, true, true) == FinishPollResult::Wait);
+        // Once EventEos arrives and clears draining=false, finish completes cleanly without closing hardware!
+        assert(pollFinishDrain(false, 0u, 0u, false, true) == FinishPollResult::CompleteClean);
+        // Genuine hung drain (no EventEos before deadline with no progress) fails over cleanly
+        assert(pollFinishDrain(false, 0u, 0u, true, false) == FinishPollResult::TimedOut);
+        assert(pollFinishDrain(true, 2u, 2u, true, false) == FinishPollResult::TimedOut);
+    }
+
+    // 9. P0-2 Demt overflow pruning + snapshot finish-batch isolation
+    {
+        SentDemt d[MaxSentDemts] = {};
+        unsigned cnt = 0;
+        for (unsigned i = 0; i < MaxSentDemts; ++i) recordSentDemt(d, cnt, i + 1, 100 + i, 50);
+        assert(cnt == MaxSentDemts);
+        // Adding one more after oldest expired (>50 ticks) prunes aged slots cleanly and keeps newest request
+        recordSentDemt(d, cnt, 9999, 175, 50);
+        assert(cnt < MaxSentDemts);
+        bool sawNewest = false;
+        for (unsigned i = 0; i < cnt; ++i) if (d[i].request == 9999) sawNewest = true;
+        assert(sawNewest);
+
+        // RequestQueue batch snapshot stops at snapshotted boundary while live additions stay queued
+        RequestQueue<MaxFinishRequests> q;
+        assert(q.push(1) && q.push(2));
+        unsigned batch = q.count;
+        uint64_t popped = 0;
+        assert(q.pop(popped) && popped == 1);
+        assert(q.push(3));  // Arrived mid-reply while unlocked
+        assert(--batch == 1u);
+        assert(q.pop(popped) && popped == 2);
+        assert(--batch == 0u);
+        assert(!q.empty() && q.pop(popped) && popped == 3 && q.empty());
     }
 }
 
