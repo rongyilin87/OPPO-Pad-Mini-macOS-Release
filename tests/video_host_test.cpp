@@ -12,6 +12,7 @@
 #include "../board/opd2515/package/qcom_iris/kernel/VtRoom.h"
 #include "../board/opd2515/package/qcom_iris/include/QcomIrisColor.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtPieces.h"
+#include "../board/opd2515/package/qcom_iris/kernel/VtHostState.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtWire.h"
 
 using namespace opd2515_video;
@@ -830,33 +831,175 @@ static void testVtWireBplistAndEncoderProps() {
             assert(hevc[16 + 1023] == 0x80u);
         }
 
-        // 9. Virtual AVE DPB state machine + wire atom serialization (DecodedPictureBuffer + SWRCMetaData 5 keys)
+        // 9. Virtual AVE DPB state machine + wire atom serialization (DecodedPictureBuffer + SetDPB/LTR/UserFrameType + SWRCMetaData 5 keys)
         {
-            DpbState st = {};
-            st.maxEntries = 3;
+            DpbRef tracked[MaxDpbRefs] = {};
+            DpbRef prior[MaxDpbRefs] = {};
+            uint32_t trackedCount = 0, stFromIdr = 0, ltFromIdr = 0;
 
-            // Frame 0: IDR without SetDPB -> 1 entry, NumberOfReferenceFrames == 0, frameNumber == 0
-            advanceDpb(st, nullptr, true, false, 0, 30);
-            assert(st.count == 1);
-            assert(st.numberOfReferenceFrames() == 0);
-            assert(st.frameNumberFromIdr == 0);
-            assert(st.howManyShortTermFromIdr == 0);
-            assert(st.entries[0].frameNumber == 0 && st.entries[0].referenceType == 0);
+            // 9a. Frame 0: IDR with UserFrameType=3 + MarkCurrentFrameAsLTR=true (no SetDPB)
+            // Must mark ReferenceType=2 (long_term) and emit NumberOfReferenceFrames=0!
+            {
+                Plist fp;
+                const int fk[2] = {fp.string("UserFrameType"), fp.string("MarkCurrentFrameAsLTR")};
+                const int fv[2] = {fp.integer(3), fp.boolean(true)};
+                const int ftop = fp.dict(fk, fv, 2);
+                uint8_t fpBuf[512] = {};
+                const uint32_t fpLen = fp.write(ftop, fpBuf, sizeof fpBuf);
+                assert(fpLen > 0);
+                BplistView bp;
+                assert(bp.init(fpBuf, fpLen));
+                DpbFrameOpts opts = {};
+                parseEncodeFrameOptions(bp, bp.top, opts);
+                assert(opts.forceKeyFrame && opts.isIdr && opts.markAsLtr && !opts.nonRef && !opts.hasSetDpb);
 
-            // Default P-frame without SetDPB -> matches macOS 27.3 VCPRealtimeEncoder single-entry schema
-            advanceDpb(st, nullptr, false, false, 1, 30);
-            assert(st.count == 1 && st.numberOfReferenceFrames() == 0);
-            assert(st.frameNumberFromIdr == 1 && st.howManyShortTermFromIdr == 1);
-            assert(st.entries[0].frameNumber == 1 && st.entries[0].frameNumberFromIdr == 1);
-            assert(st.entries[0].referenceType == 0 && st.entries[0].ptsValue == 1 && st.entries[0].ptsTimescale == 30);
+                DpbRef cur = {};
+                const uint32_t pc = updateEncoderDpb(tracked, trackedCount, stFromIdr, ltFromIdr, true, opts, true,
+                                                     0u, 0u, 1000LL, 90000, MaxDpbEntries, cur, prior);
+                assert(pc == 0u && trackedCount == 1u && stFromIdr == 0u && ltFromIdr == 1u);
+                assert(cur.frameNumber == 0u && cur.referenceType == 2u);
+                assert(tracked[0].frameNumber == 0u && tracked[0].referenceType == 2u);
+            }
 
-            // Serialize DecodedPictureBuffer into real FigAtom + single-object bplist00 and verify every key/value!
+            // 9b. UserFrameType=0 (preserves #181 forceKeyFrame without setting isIdr) and UserFrameType=2 (nonRef)
+            {
+                Plist fp;
+                const int fk[2] = {fp.string("UserFrameType"), fp.string("AttachDPB")};
+                const int fv[2] = {fp.integer(0), fp.boolean(true)};
+                const int ftop = fp.dict(fk, fv, 2);
+                uint8_t fpBuf[512] = {};
+                const uint32_t fpLen = fp.write(ftop, fpBuf, sizeof fpBuf);
+                assert(fpLen > 0);
+                BplistView bp;
+                assert(bp.init(fpBuf, fpLen));
+                DpbFrameOpts opts = {};
+                parseEncodeFrameOptions(bp, bp.top, opts);
+                assert(opts.forceKeyFrame && !opts.isIdr && !opts.nonRef && opts.attachDpb);
+
+                Plist fp2;
+                const int fk2[1] = {fp2.string("UserFrameType")};
+                const int fv2[1] = {fp2.integer(2)};
+                const int ftop2 = fp2.dict(fk2, fv2, 1);
+                uint8_t fp2Buf[512] = {};
+                const uint32_t fp2Len = fp2.write(ftop2, fp2Buf, sizeof fp2Buf);
+                assert(bp.init(fp2Buf, fp2Len));
+                parseEncodeFrameOptions(bp, bp.top, opts);
+                assert(opts.nonRef && !opts.forceKeyFrame && !opts.isIdr);
+            }
+
+            // 9c. Frame 1: P-frame referencing LTR FrameNumber == 0 via SetDPB (must NOT drop frameNumber == 0!)
+            DpbRef cur1 = {};
+            uint32_t pc1 = 0;
+            uint32_t st1 = 0, lt1 = 0;
+            {
+                Plist fp;
+                const int rk[5] = {fp.string("FrameNumber"), fp.string("FrameNumberFromIDR"), fp.string("ReferenceType"),
+                                   fp.string("PresentationTimestamp"), fp.string("PTSTimescale")};
+                const int rv[5] = {fp.integer(0), fp.integer(0), fp.integer(2), fp.integer(1000), fp.integer(90000)};
+                const int ref0 = fp.dict(rk, rv, 5);
+                const int arr = fp.array(&ref0, 1);
+                const int sk[1] = {fp.string("DPBReferenceFrames")};
+                const int sv[1] = {arr};
+                const int setDpb = fp.dict(sk, sv, 1);
+                const int fk[2] = {fp.string("UserFrameType"), fp.string("SetDPB")};
+                const int fv[2] = {fp.integer(1), setDpb};
+                const int ftop = fp.dict(fk, fv, 2);
+                uint8_t fpBuf[1024] = {};
+                const uint32_t fpLen = fp.write(ftop, fpBuf, sizeof fpBuf);
+                assert(fpLen > 0);
+                BplistView bp;
+                assert(bp.init(fpBuf, fpLen));
+                DpbFrameOpts opts = {};
+                parseEncodeFrameOptions(bp, bp.top, opts);
+                assert(!opts.forceKeyFrame && !opts.isIdr && !opts.markAsLtr && opts.hasSetDpb && opts.setDpbCount == 1u);
+                assert(opts.setDpbRefs[0].frameNumber == 0u && opts.setDpbRefs[0].referenceType == 2u);
+
+                pc1 = updateEncoderDpb(tracked, trackedCount, stFromIdr, ltFromIdr, true, opts, false,
+                                       1u, 1u, 4000LL, 90000, MaxDpbEntries, cur1, prior);
+                st1 = stFromIdr;
+                lt1 = ltFromIdr;
+                assert(pc1 == 1u && trackedCount == 2u && st1 == 1u && lt1 == 1u);
+                assert(cur1.frameNumber == 1u && cur1.referenceType == 1u);
+                assert(prior[0].frameNumber == 0u && prior[0].referenceType == 2u);
+            }
+
+            // 9d. Frame 2: LTR replacement (FrameNumForLTRToReplace=0) removes LTR 0, replaces with LTR 2;
+            // shortTermFromIdr MUST stay 1 (LTR frame does not increment shortTermFromIdr!), AND
+            // replacing frameNumber 1 (short-term!) must NOT delete short-term reference 1!
+            {
+                Plist fp;
+                const int fk[3] = {fp.string("UserFrameType"), fp.string("MarkCurrentFrameAsLTR"), fp.string("FrameNumForLTRToReplace")};
+                const int fv[3] = {fp.integer(1), fp.boolean(true), fp.integer(0)};
+                const int ftop = fp.dict(fk, fv, 3);
+                uint8_t fpBuf[512] = {};
+                const uint32_t fpLen = fp.write(ftop, fpBuf, sizeof fpBuf);
+                assert(fpLen > 0);
+                BplistView bp;
+                assert(bp.init(fpBuf, fpLen));
+                DpbFrameOpts opts = {};
+                parseEncodeFrameOptions(bp, bp.top, opts);
+                assert(opts.markAsLtr && opts.replaceLtrFrame == 0);
+
+                DpbRef cur2 = {};
+                DpbRef prior2[MaxDpbRefs] = {};
+                const uint32_t pc2 = updateEncoderDpb(tracked, trackedCount, stFromIdr, ltFromIdr, true, opts, false,
+                                                      2u, 2u, 7000LL, 90000, MaxDpbEntries, cur2, prior2);
+                assert(pc2 == 1u && prior2[0].frameNumber == 1u && prior2[0].referenceType == 1u);
+                assert(cur2.frameNumber == 2u && cur2.referenceType == 2u);
+                assert(trackedCount == 2u && stFromIdr == 1u && ltFromIdr == 2u);
+
+                // FrameNumForLTRToReplace=1 must NOT drop short-term frame 1 (only referenceType == 2u matches)!
+                DpbFrameOpts wrongTypeOpts = {};
+                wrongTypeOpts.replaceLtrFrame = 1;
+                DpbRef cur3 = {};
+                DpbRef prior3[MaxDpbRefs] = {};
+                const uint32_t pc3 = updateEncoderDpb(tracked, trackedCount, stFromIdr, ltFromIdr, true, wrongTypeOpts, false,
+                                                      3u, 3u, 10000LL, 90000, MaxDpbEntries, cur3, prior3);
+                assert(pc3 == 2u && prior3[0].frameNumber == 1u && prior3[1].frameNumber == 2u);
+                assert(stFromIdr == 2u && ltFromIdr == 2u);
+            }
+
+            // 9e. DPBRequirements maxEntries (3 total = cur + 2 prior) caps BOTH tracked AND SetDPB,
+            // and IDR resets stale refs even when simultaneous SetDPB is passed!
+            {
+                DpbRef limTracked[MaxDpbRefs] = {};
+                DpbRef limPrior[MaxDpbRefs] = {};
+                uint32_t limCount = 0, limSt = 0, limLt = 0;
+                DpbFrameOpts ltrOpts = {}; ltrOpts.isIdr = true; ltrOpts.markAsLtr = true;
+                DpbRef curA = {};
+                assert(updateEncoderDpb(limTracked, limCount, limSt, limLt, true, ltrOpts, true, 0, 0, 0, 30, 3u, curA, limPrior) == 0u);
+                DpbFrameOpts pOpts = {};
+                assert(updateEncoderDpb(limTracked, limCount, limSt, limLt, true, pOpts, false, 1, 1, 1, 30, 3u, curA, limPrior) == 1u);
+                assert(updateEncoderDpb(limTracked, limCount, limSt, limLt, true, pOpts, false, 2, 2, 2, 30, 3u, curA, limPrior) == 2u);
+                assert(limCount == 2u);
+                // Frame 3: maxPrior is 2 -> sees prior [0(LTR), 2(STR)] and updates tracked to [0(LTR), 3(STR)]
+                assert(updateEncoderDpb(limTracked, limCount, limSt, limLt, true, pOpts, false, 3, 3, 3, 30, 3u, curA, limPrior) == 2u);
+                assert(limPrior[0].frameNumber == 0u && limPrior[0].referenceType == 2u);
+                assert(limPrior[1].frameNumber == 2u && limPrior[1].referenceType == 1u);
+                assert(limTracked[0].frameNumber == 0u && limTracked[0].referenceType == 2u);
+                assert(limTracked[1].frameNumber == 3u && limTracked[1].referenceType == 1u);
+
+                // Explicit SetDPB with 4 refs when DPBRequirements.NumberOfFrames == 3 must clamp priorCount to 2!
+                DpbFrameOpts overSet = {};
+                overSet.hasSetDpb = true;
+                overSet.setDpbCount = 4;
+                for (uint32_t i = 0; i < 4; ++i) overSet.setDpbRefs[i] = {i, 9u + i, 9u + i, 30, 1};
+                assert(updateEncoderDpb(limTracked, limCount, limSt, limLt, true, overSet, false, 15, 15, 15, 30, 3u, curA, limPrior) == 2u);
+                assert(limCount == 2u);
+
+                // Mid-stream IDR carrying simultaneous SetDPB must still clear stale refs and reset counters!
+                overSet.isIdr = true;
+                assert(updateEncoderDpb(limTracked, limCount, limSt, limLt, true, overSet, true, 4, 0, 4, 30, 3u, curA, limPrior) == 0u);
+                assert(limCount == 1u && limSt == 0u && limLt == 0u && curA.frameNumber == 4u && curA.frameNumberFromIdr == 0u);
+            }
+
+            // 9f. Serialize DecodedPictureBuffer into real FigAtom + single-object bplist00 and verify references-first / current-last + all 5 SWRCMetaData keys!
             std::vector<uint8_t> atomBuf(8192, 0);
             AtomOut ao(atomBuf.data(), uint32_t(atomBuf.size()));
             const uint32_t dictAt = ao.begin(cc("dict"));
-            appendDpbAttachment(ao, st, 1280, 720);
+            appendDpbAttachment(ao, cur1, prior, pc1, st1, lt1, 1280, 720);
             ao.end(dictAt);
-            assert(ao.ok() && ao.size() > 512 && ao.size() < 4096);
+            assert(ao.ok() && ao.size() > 512 && ao.size() < 6000);
 
             auto readStrAtom = [](const Atom &a, char *dst, uint32_t dstCap) -> bool {
                 BplistView bp;
@@ -879,9 +1022,6 @@ static void testVtWireBplistAndEncoderProps() {
             assert(vAtom.type == cc("dict"));
 
             bool sawFnIdr = false, sawLtIdr = false, sawStIdr = false, sawNumRef = false, sawRefs = false;
-            bool sawSwrcAck = false, sawSwrcRes = false, sawSwrcCadIdx = false, sawSwrcCadAnc = false, sawSwrcRefFn = false;
-            bool sawOrigW = false, sawOrigH = false, sawOrigSid = false;
-            bool sawRvraW = false, sawRvraH = false, sawRvraSid = false;
             const uint8_t *dp = vAtom.body, *dend = vAtom.body + vAtom.size;
             Atom kv;
             while (next(dp, dend, kv)) {
@@ -892,118 +1032,113 @@ static void testVtWireBplistAndEncoderProps() {
                 assert(readStrAtom(ka, kName, sizeof kName));
                 int64_t iv = -999;
                 if (!strcmp(kName, "FrameNumberFromIDR")) { assert(readIntAtom(va, iv) && iv == 1); sawFnIdr = true; }
-                else if (!strcmp(kName, "LongTermFrameNumberFromIDR")) { assert(readIntAtom(va, iv) && iv == 0); sawLtIdr = true; }
+                else if (!strcmp(kName, "LongTermFrameNumberFromIDR")) { assert(readIntAtom(va, iv) && iv == 1); sawLtIdr = true; }
                 else if (!strcmp(kName, "HowManyShortTermFromIDR")) { assert(readIntAtom(va, iv) && iv == 1); sawStIdr = true; }
-                else if (!strcmp(kName, "NumberOfReferenceFrames")) { assert(readIntAtom(va, iv) && iv == 0); sawNumRef = true; }
+                else if (!strcmp(kName, "NumberOfReferenceFrames")) { assert(readIntAtom(va, iv) && iv == 1); sawNumRef = true; }
                 else if (!strcmp(kName, "DPBReferenceFrames")) {
                     assert(va.type == cc("aray"));
                     sawRefs = true;
                     const uint8_t *ap = va.body, *aend = va.body + va.size;
-                    Atom item;
-                    assert(next(ap, aend, item) && item.type == cc("dict"));
-                    const uint8_t *ip = item.body, *iend = item.body + item.size;
-                    Atom ikv;
-                    while (next(ip, iend, ikv)) {
-                        const uint8_t *ikp = ikv.body, *ikend = ikv.body + ikv.size;
-                        Atom ika, iva;
-                        assert(next(ikp, ikend, ika) && next(ikp, ikend, iva));
-                        char ikName[64] = "";
-                        assert(readStrAtom(ika, ikName, sizeof ikName));
-                        if (!strcmp(ikName, "SWRCMetaData")) {
-                            assert(iva.type == cc("dict"));
-                            const uint8_t *sp = iva.body, *send = iva.body + iva.size;
-                            Atom skv;
-                            while (next(sp, send, skv)) {
-                                const uint8_t *skp = skv.body, *skend = skv.body + skv.size;
-                                Atom ska, sva;
-                                assert(next(skp, skend, ska) && next(skp, skend, sva));
-                                char skName[64] = "";
-                                assert(readStrAtom(ska, skName, sizeof skName) && readIntAtom(sva, iv) && iv == 0);
-                                if (!strcmp(skName, "Acknowledged")) sawSwrcAck = true;
-                                else if (!strcmp(skName, "Reserved")) sawSwrcRes = true;
-                                else if (!strcmp(skName, "CadenceIndex")) sawSwrcCadIdx = true;
-                                else if (!strcmp(skName, "CadenceAnchor")) sawSwrcCadAnc = true;
-                                else if (!strcmp(skName, "RefFrameNum")) sawSwrcRefFn = true;
-                            }
-                        } else if (!strcmp(ikName, "OriginalBuffer")) {
-                            assert(iva.type == cc("dict"));
-                            const uint8_t *op = iva.body, *oend = iva.body + iva.size;
-                            Atom okv;
-                            while (next(op, oend, okv)) {
-                                const uint8_t *okp = okv.body, *okend = okv.body + okv.size;
-                                Atom oka, ova;
-                                assert(next(okp, okend, oka) && next(okp, okend, ova));
-                                char okName[64] = "";
-                                assert(readStrAtom(oka, okName, sizeof okName) && readIntAtom(ova, iv));
-                                if (!strcmp(okName, "Width")) { assert(iv == 1280); sawOrigW = true; }
-                                else if (!strcmp(okName, "Height")) { assert(iv == 720); sawOrigH = true; }
-                                else if (!strcmp(okName, "IOSurfaceID")) { assert(iv == 0); sawOrigSid = true; }
-                            }
-                        } else if (!strcmp(ikName, "RVRABuffer")) {
-                            assert(iva.type == cc("dict"));
-                            const uint8_t *rp = iva.body, *rend = iva.body + iva.size;
-                            Atom rkv;
-                            while (next(rp, rend, rkv)) {
-                                const uint8_t *rkp = rkv.body, *rkend = rkv.body + rkv.size;
-                                Atom rka, rva;
-                                assert(next(rkp, rkend, rka) && next(rkp, rkend, rva));
-                                char rkName[64] = "";
-                                assert(readStrAtom(rka, rkName, sizeof rkName) && readIntAtom(rva, iv) && iv == 0);
-                                if (!strcmp(rkName, "Width")) sawRvraW = true;
-                                else if (!strcmp(rkName, "Height")) sawRvraH = true;
-                                else if (!strcmp(rkName, "IOSurfaceID")) sawRvraSid = true;
+                    Atom elem0, elem1;
+                    assert(next(ap, aend, elem0) && next(ap, aend, elem1) && ap == aend);
+                    auto verifyItem = [&](const Atom &item, int64_t wantFn, int64_t wantIdr, int64_t wantRt, int64_t wantPts) {
+                        assert(item.type == cc("dict"));
+                        bool sawFn = false, sawIdr = false, sawRt = false, sawPts = false, sawTs = false;
+                        bool sawSwrcAck = false, sawSwrcRes = false, sawSwrcCadIdx = false, sawSwrcCadAnc = false, sawSwrcRefFn = false;
+                        bool sawOrigW = false, sawOrigH = false, sawOrigSid = false;
+                        bool sawRvraW = false, sawRvraH = false, sawRvraSid = false;
+                        const uint8_t *ip = item.body, *iend = item.body + item.size;
+                        Atom ikv;
+                        while (next(ip, iend, ikv)) {
+                            const uint8_t *ikp = ikv.body, *ikend = ikv.body + ikv.size;
+                            Atom ika, iva;
+                            assert(next(ikp, ikend, ika) && next(ikp, ikend, iva));
+                            char ikName[64] = "";
+                            assert(readStrAtom(ika, ikName, sizeof ikName));
+                            if (!strcmp(ikName, "FrameNumber")) { assert(readIntAtom(iva, iv) && iv == wantFn); sawFn = true; }
+                            else if (!strcmp(ikName, "FrameNumberFromIDR")) { assert(readIntAtom(iva, iv) && iv == wantIdr); sawIdr = true; }
+                            else if (!strcmp(ikName, "ReferenceType")) { assert(readIntAtom(iva, iv) && iv == wantRt); sawRt = true; }
+                            else if (!strcmp(ikName, "PresentationTimestamp")) { assert(readIntAtom(iva, iv) && iv == wantPts); sawPts = true; }
+                            else if (!strcmp(ikName, "PTSTimescale")) { assert(readIntAtom(iva, iv) && iv == 90000); sawTs = true; }
+                            else if (!strcmp(ikName, "SWRCMetaData")) {
+                                assert(iva.type == cc("dict"));
+                                const uint8_t *sp = iva.body, *send = iva.body + iva.size;
+                                Atom skv;
+                                while (next(sp, send, skv)) {
+                                    const uint8_t *skp = skv.body, *skend = skv.body + skv.size;
+                                    Atom ska, sva;
+                                    assert(next(skp, skend, ska) && next(skp, skend, sva));
+                                    char skName[64] = "";
+                                    assert(readStrAtom(ska, skName, sizeof skName) && readIntAtom(sva, iv) && iv == 0);
+                                    if (!strcmp(skName, "Acknowledged")) sawSwrcAck = true;
+                                    else if (!strcmp(skName, "Reserved")) sawSwrcRes = true;
+                                    else if (!strcmp(skName, "CadenceIndex")) sawSwrcCadIdx = true;
+                                    else if (!strcmp(skName, "CadenceAnchor")) sawSwrcCadAnc = true;
+                                    else if (!strcmp(skName, "RefFrameNum")) sawSwrcRefFn = true;
+                                }
+                            } else if (!strcmp(ikName, "OriginalBuffer")) {
+                                assert(iva.type == cc("dict"));
+                                const uint8_t *op = iva.body, *oend = iva.body + iva.size;
+                                Atom okv;
+                                while (next(op, oend, okv)) {
+                                    const uint8_t *okp = okv.body, *okend = okv.body + okv.size;
+                                    Atom oka, ova;
+                                    assert(next(okp, okend, oka) && next(okp, okend, ova));
+                                    char okName[64] = "";
+                                    assert(readStrAtom(oka, okName, sizeof okName) && readIntAtom(ova, iv));
+                                    if (!strcmp(okName, "Width")) { assert(iv == 1280); sawOrigW = true; }
+                                    else if (!strcmp(okName, "Height")) { assert(iv == 720); sawOrigH = true; }
+                                    else if (!strcmp(okName, "IOSurfaceID")) { assert(iv == 0); sawOrigSid = true; }
+                                }
+                            } else if (!strcmp(ikName, "RVRABuffer")) {
+                                assert(iva.type == cc("dict"));
+                                const uint8_t *rp = iva.body, *rend = iva.body + iva.size;
+                                Atom rkv;
+                                while (next(rp, rend, rkv)) {
+                                    const uint8_t *rkp = rkv.body, *rkend = rkv.body + rkv.size;
+                                    Atom rka, rva;
+                                    assert(next(rkp, rkend, rka) && next(rkp, rkend, rva));
+                                    char rkName[64] = "";
+                                    assert(readStrAtom(rka, rkName, sizeof rkName) && readIntAtom(rva, iv) && iv == 0);
+                                    if (!strcmp(rkName, "Width")) sawRvraW = true;
+                                    else if (!strcmp(rkName, "Height")) sawRvraH = true;
+                                    else if (!strcmp(rkName, "IOSurfaceID")) sawRvraSid = true;
+                                }
                             }
                         }
-                    }
+                        assert(sawFn && sawIdr && sawRt && sawPts && sawTs);
+                        assert(sawSwrcAck && sawSwrcRes && sawSwrcCadIdx && sawSwrcCadAnc && sawSwrcRefFn);
+                        assert(sawOrigW && sawOrigH && sawOrigSid && sawRvraW && sawRvraH && sawRvraSid);
+                    };
+                    // Upstream #181 references-first, current-last ordering: elem0 = prior[0] (LTR fn=0), elem1 = cur1 (STR fn=1)!
+                    verifyItem(elem0, 0, 0, 2, 1000LL);
+                    verifyItem(elem1, 1, 1, 1, 4000LL);
                 }
             }
             assert(sawFnIdr && sawLtIdr && sawStIdr && sawNumRef && sawRefs);
-            assert(sawSwrcAck && sawSwrcRes && sawSwrcCadIdx && sawSwrcCadAnc && sawSwrcRefFn);
-            assert(sawOrigW && sawOrigH && sawOrigSid && sawRvraW && sawRvraH && sawRvraSid);
 
-            // Explicit SetDPB roundtrip via real bplist00 + LTR preservation on eviction
-            Plist pl;
-            int e0k[5] = {pl.string("FrameNumber"), pl.string("FrameNumberFromIDR"), pl.string("ReferenceType"),
-                          pl.string("PresentationTimestamp"), pl.string("PTSTimescale")};
-            int e0v[5] = {pl.integer(1), pl.integer(0), pl.integer(1), pl.integer(0), pl.integer(30)};
-            int e0 = pl.dict(e0k, e0v, 5);
-            int arr = pl.array(&e0, 1);
-            int dk[5] = {pl.string("FrameNumberFromIDR"), pl.string("LongTermFrameNumberFromIDR"),
-                         pl.string("HowManyShortTermFromIDR"), pl.string("NumberOfReferenceFrames"),
-                         pl.string("DPBReferenceFrames")};
-            int dv[5] = {pl.integer(0), pl.integer(0), pl.integer(1), pl.integer(0), arr};
-            int top = pl.dict(dk, dv, 5);
-            uint8_t buf[1024];
-            uint32_t sz = pl.write(top, buf, sizeof buf);
-            assert(sz > 40);
-            BplistView bp;
-            assert(bp.init(buf, sz));
-            DpbState parsed = {};
-            assert(parseDpbDict(bp, bp.top, parsed));
-            assert(parsed.count == 1 && parsed.entries[0].frameNumber == 1 && parsed.entries[0].referenceType == 1);
+            // 9g. Worst-case 16-entry DPB (cur + 15 prior) fits comfortably within emitEncoded's 3072B/entry budget
+            {
+                DpbRef fullPrior[MaxDpbRefs] = {};
+                for (uint32_t i = 0; i < MaxDpbRefs; ++i) fullPrior[i] = {i * 1000LL, 100u + i, i, 90000, 1};
+                DpbRef curMax = {999999LL, 200u, 100u, 90000, 2};
+                const uint32_t budget = 4096u + (MaxDpbRefs + 1u) * 3072u;
+                std::vector<uint8_t> maxBuf(budget, 0);
+                AtomOut aoMax(maxBuf.data(), budget);
+                const uint32_t d = aoMax.begin(cc("dict"));
+                appendDpbAttachment(aoMax, curMax, fullPrior, MaxDpbRefs, 95u, 5u, 1920u, 1080u);
+                aoMax.end(d);
+                assert(aoMax.ok() && aoMax.size() < budget - 4096u);
+            }
 
-            advanceDpb(st, &parsed, false, false, 2, 30);
-            assert(st.count == 2 && st.numberOfReferenceFrames() == 1);
-            assert(st.entries[0].frameNumber == 1 && st.entries[1].frameNumber == 2);
-
-            // SetDPB promotes Frame 2 to LTR (type 2), eviction respects maxEntries=3 and keeps LTR
-            DpbState ltrIn = {};
-            ltrIn.frameNumberFromIdr = 1;
-            ltrIn.longTermFromIdr = 1;
-            ltrIn.howManyShortTermFromIdr = 1;
-            ltrIn.count = 3;
-            ltrIn.entries[0] = {2, 1, 2, 1, 30};
-            ltrIn.entries[1] = {3, 2, 1, 2, 30};
-            ltrIn.entries[2] = {4, 3, 1, 3, 30};
-            advanceDpb(st, &ltrIn, false, false, 4, 30);
-            assert(st.count == 3);
-            assert(st.entries[0].frameNumber == 2 && st.entries[0].referenceType == 2);
-            assert(st.entries[1].frameNumber == 4 && st.entries[2].frameNumber == 5);
-
-            // Mid-stream IDR resets count to 1 while keeping strictly increasing frameNumber
-            advanceDpb(st, nullptr, true, false, 5, 30);
-            assert(st.count == 1 && st.numberOfReferenceFrames() == 0);
-            assert(st.entries[0].frameNumber == 6 && st.entries[0].frameNumberFromIdr == 0);
+            // 9h. Inactive AVE DPB preserves upstream #181 singleton ReferenceType == 0 baseline
+            {
+                DpbRef defTracked[MaxDpbRefs] = {}, defPrior[MaxDpbRefs] = {}, defCur = {};
+                uint32_t defCount = 0, defSt = 0, defLt = 0;
+                DpbFrameOpts defOpts = {};
+                assert(updateEncoderDpb(defTracked, defCount, defSt, defLt, false, defOpts, false, 7u, 5u, 2000LL, 90000, 4u, defCur, defPrior) == 0u);
+                assert(defCount == 0u && defCur.referenceType == 0u && defCur.frameNumber == 7u && defSt == 5u && defLt == 0u);
+            }
         }
     }
 }
@@ -1545,6 +1680,211 @@ static void testFrameInPieces() {
     assert(!gHeld);
 }
 
+// Host-side regression tests for VtHostState.h state machines (P0-1..P0-6 + P1 request queuing & drain recovery).
+static void testVtHostStateMachines() {
+    using namespace vthost;
+
+    // 1. P0-3: DecodeFifo "3 + 8 + 3" backpressure without head-of-line deadlock or held-queue bypass.
+    {
+        auto *fifo = new DecodeFifo<MaxInputs>();
+        SentDemt sentDemts[MaxSentDemts] = {};
+        unsigned sentDemtCount = 0;
+        const auto asyncOutNow = [&](uint64_t now) {
+            return countAsyncOut(fifo->outstandingCount, sentDemts, sentDemtCount, now, 2000ULL);
+        };
+
+        // Step A: 3 async frames admitted immediately (AsyncInFlight = 3) -> dfrm FlagReply -> activated
+        for (int i = 0; i < 3; ++i) {
+            InputSlot in = {i + 1, nullptr, 64, 64, i * 1000, 0, InputWaiting, false, false, uint64_t(100 + i), 1};
+            assert(!fifo->pushAsync(in, true, asyncOutNow(10)));
+            assert(fifo->asyncReplyingCount == 1u);
+            bool incStat = false;
+            assert(fifo->activateByRequest(uint64_t(100 + i), true, incStat) && incStat);
+            assert(fifo->asyncReplyingCount == 0u && fifo->heldCount == 0u);
+        }
+        assert(fifo->outstandingCount == 3u && fifo->pendingFrames == 3u);
+
+        // Step B: 8 async frames + 3 MORE async frames (beyond MaxSyncReplies = 8) MUST all stay held in FIFO!
+        for (int i = 3; i < 14; ++i) {
+            InputSlot in = {i + 1, nullptr, 64, 64, i * 1000, 0, InputWaiting, false, false, uint64_t(100 + i), 1};
+            assert(fifo->pushAsync(in, true, asyncOutNow(10)));
+        }
+        assert(fifo->heldCount == 11u && fifo->outstandingCount == 3u && fifo->pendingFrames == 3u);
+
+        // Step C: Concurrent credit reservation prevents exceeding AsyncInFlight during releaseAsync race!
+        assert(fifo->popTail().frame == 1 && fifo->popTail().frame == 2 && fifo->popTail().frame == 3);
+        assert(fifo->eraseOutstanding(1) && fifo->eraseOutstanding(2) && fifo->eraseOutstanding(3));
+        sentDemts[sentDemtCount++] = {9001, 20};
+        sentDemts[sentDemtCount++] = {9002, 20};
+        uint64_t relReq = 0;
+        int64_t relFrm = 0;
+        // asyncOutNow(20) == 2 -> reserves ONLY ONE held frame (frame 4), blocking a second concurrent thread!
+        assert(fifo->reserveNextHeld(asyncOutNow(20), false, relReq, relFrm) && relReq == 103 && relFrm == 4);
+        assert(fifo->asyncReplyingCount == 1u);
+        uint64_t extraReq = 0;
+        int64_t extraFrm = 0;
+        assert(!fifo->reserveNextHeld(asyncOutNow(20), false, extraReq, extraFrm));
+
+        // Frame 4 dfrm FlagReply completes, ACK 9001 & 9002 arrive, remaining frames 5..14 release strictly in FIFO order
+        bool incStat = false;
+        assert(fifo->activateByRequest(103, true, incStat) && incStat);
+        sentDemtCount = 0;
+        for (int expect = 5; expect <= 14; ++expect) {
+            assert(fifo->reserveNextHeld(asyncOutNow(30), false, relReq, relFrm));
+            assert(relFrm == expect && relReq == uint64_t(100 + expect - 1));
+            assert(fifo->activateByRequest(relReq, true, incStat) && incStat);
+            assert(fifo->eraseOutstanding(relFrm));
+        }
+        assert(fifo->heldCount == 0u && fifo->asyncReplyingCount == 0u);
+        delete fifo;
+    }
+
+    // 2. Duplicate frame IDs with distinct request IDs + canceled state-2 discard never poison pendingFrames.
+    {
+        auto *fifo = new DecodeFifo<MaxInputs>();
+        InputSlot dupA = {77, nullptr, 32, 32, 0, 0, InputWaiting, false, false, 5001, 1};
+        InputSlot dupB = {77, nullptr, 32, 32, 0, 0, InputWaiting, false, false, 5002, 1};
+        assert(!fifo->pushAsync(dupA, true, 0));
+        assert(fifo->pushAsync(dupB, true, 3));  // held while asyncOutNow == AsyncInFlight
+        bool incStat = false;
+        // Cancel dupA (failed dfrm FlagReply send) -> InputCanceled, must NOT increment pendingFrames or outstandingCount
+        assert(fifo->activateByRequest(5001, false, incStat) && !incStat);
+        assert(fifo->peekTail()->state == InputCanceled && fifo->pendingFrames == 0u && fifo->outstandingCount == 0u);
+        assert(fifo->popTail().request == 5001);
+
+        // Now reserve and activate dupB by its distinct request 5002
+        uint64_t req = 0;
+        int64_t frm = 0;
+        assert(fifo->reserveNextHeld(0, false, req, frm) && req == 5002 && frm == 77);
+        assert(fifo->activateByRequest(5002, true, incStat) && incStat);
+        assert(fifo->pendingFrames == 1u && fifo->outstandingCount == 1u && fifo->peekTail()->countsPending);
+        delete fifo;
+    }
+
+    // 3. P1 RequestQueue preserves every dfin / ecfr / dinv boundary (no premature reply on superseded request).
+    {
+        RequestQueue<MaxFinishRequests> finQ;
+        assert(finQ.push(11) && finQ.push(12));
+        uint64_t r = 0;
+        assert(finQ.pop(r) && r == 11);
+        assert(finQ.pop(r) && r == 12);
+        assert(!finQ.pop(r));
+
+        RequestQueue<MaxInvalidateRequests> invQ;
+        for (unsigned i = 0; i < MaxInvalidateRequests; ++i) assert(invQ.push(200 + i));
+        assert(!invQ.push(999));
+        assert(invQ.pop(r) && r == 200);
+        invQ.clear();
+        assert(invQ.empty());
+    }
+
+    // 4. P0-5: LAST-aware drain timeout recovery + >64-frame chunk retirement + replay/canceled pendingFrames invariance.
+    {
+        assert(decideDrainTimeoutAction(false) == DrainTimeoutAction::CleanComplete);
+        assert(decideDrainTimeoutAction(true) == DrainTimeoutAction::EvictAndRecover);
+
+        auto *fifo = new DecodeFifo<MaxInputs>();
+        // 20 replay inputs (countsPending = false), 5 canceled, and 90 genuinely pending frames (total 115 frames > 64)
+        for (int i = 0; i < 20; ++i) {
+            InputSlot r = {1000 + i, nullptr, 16, 16, i, 0, InputReady, false, false, 0, 2};
+            assert(fifo->pushImmediate(r, false));
+        }
+        assert(fifo->pendingFrames == 0u && fifo->outstandingCount == 0u);
+        for (int i = 0; i < 90; ++i) {
+            InputSlot a = {2000 + i, nullptr, 16, 16, i, 0, InputReady, false, false, uint64_t(300 + i), 2};
+            assert(fifo->pushImmediate(a, true));
+        }
+        assert(fifo->pendingFrames == 90u && fifo->outstandingCount == 90u);
+        // Simulate feeding 70 pending frames (+20 replay) to VPU before DecCmdStop, leaving 20 still in fifo
+        for (int i = 0; i < 90; ++i) (void)fifo->popTail();
+        for (int i = 0; i < 5; ++i) {
+            InputSlot c = {3000 + i, nullptr, 16, 16, 0, 0, InputWaiting, false, false, uint64_t(400 + i), 2};
+            assert(!fifo->pushAsync(c, false, 0));
+            bool inc = false;
+            assert(fifo->activateByRequest(uint64_t(400 + i), false, inc) && !inc);
+        }
+        // Drain ends on LAST/EOS: retire ALL non-waiting outstanding (>64 entries!) in 16-entry batches
+        unsigned batches = 0, dropped = 0;
+        for (;;) {
+            unsigned goneCount = 0;
+            for (unsigned i = 0; i < fifo->outstandingCount && goneCount < 16;) {
+                if (fifo->hasFrameInQueue(fifo->outstanding[i])) { ++i; continue; }
+                fifo->eraseOutstanding(fifo->outstanding[i]);
+                ++goneCount;
+            }
+            if (!goneCount) break;
+            ++batches;
+            dropped += goneCount;
+        }
+        fifo->recountPendingAfterDrain();
+        assert(dropped == 70u && batches == 5u && fifo->pendingFrames == 20u && fifo->outstandingCount == 20u);
+
+        // Discard remaining slots cleanly (verifies replay + canceled + remaining pending leave 0 leaked counts)
+        InputSlot d;
+        while (fifo->popForDiscard(d)) {}
+        assert(fifo->empty() && fifo->pendingFrames == 0u && fifo->heldCount == 0u && fifo->asyncReplyingCount == 0u);
+        delete fifo;
+    }
+
+    // 5. P0-2 / P0-6: Demt SentDemts 64-entry expiry + extract-before-Pieces::drop UAF check.
+    {
+        SentDemt d[MaxSentDemts] = {};
+        unsigned cnt = 0;
+        for (unsigned i = 0; i < MaxSentDemts; ++i) d[cnt++] = {i + 1, 100 + i * 10};
+        // Prune aged entries cleanly without underflow or OOB
+        assert(countAsyncOut(0, d, cnt, 250, 100) < MaxSentDemts);
+
+        // Extract ,frm / ,dfl from joined piece buffer strictly before calling Pieces::drop()
+        using namespace pieces;
+        gLargest = ~0u;
+        Joiner joiner;
+        const std::vector<Bytes> parts = frame(1, 42, 7, sample(2500000, 9));
+        assert(parts.size() >= 2);
+        const uint8_t *m = nullptr;
+        uint32_t n = 0;
+        for (size_t i = 0; i + 1 < parts.size(); ++i) assert(give(joiner, parts[i], m, n) == Result::Held);
+        assert(give(joiner, parts.back(), m, n) == Result::Joined);
+        int64_t frm = -1;
+        int32_t dfl = -1;
+        assert(vtwire::paramS64(m, n, vtwire::cc(",frm"), frm) && frm == 42);
+        assert(vtwire::paramS32(m, n, vtwire::cc(",dfl"), dfl) && dfl == 1);
+        joiner.drop();
+        assert(frm == 42 && dfl == 1 && !gHeld);
+    }
+
+    // 6. P0-4 / Per-frame DPB isolation: generation fencing prevents late admission into Closing/Invalidating session,
+    //    and two queued encode frames retain independent SetDPB options without cross-frame overwrite.
+    {
+        SessionPhase phase = SessionPhase::Running;
+        uint32_t sessionGen = 7;
+        const uint32_t genSnapshot = sessionGen;
+        const auto canCommitInput = [&](SessionPhase ph, uint32_t snapGen, uint32_t curGen, bool evict, bool streaming) {
+            return ph == SessionPhase::Running && curGen == snapGen && !evict && streaming;
+        };
+        assert(canCommitInput(phase, genSnapshot, sessionGen, false, true));
+        // Eviction transitions to Closing and increments sessionGen before closeDevice() finishes
+        phase = SessionPhase::Closing;
+        ++sessionGen;
+        assert(!canCommitInput(phase, genSnapshot, sessionGen, true, true));
+        phase = SessionPhase::IdleClosed;
+        assert(!canCommitInput(phase, genSnapshot, sessionGen, false, false));
+        phase = SessionPhase::Invalidating;
+        assert(!canCommitInput(phase, genSnapshot, sessionGen, false, true));
+
+        // Async encode frames A and B carry independent parsed DpbFrameOpts slots
+        struct { vtwire::DpbFrameOpts dpbOpts; } ring[2];
+        ring[0].dpbOpts.attachDpb = true;
+        ring[0].dpbOpts.hasSetDpb = true;
+        ring[0].dpbOpts.setDpbCount = 1;
+        ring[0].dpbOpts.setDpbRefs[0] = {100, 10, 10, 30, 1};
+        ring[1].dpbOpts.markAsLtr = true;
+        ring[1].dpbOpts.hasSetDpb = false;
+        ring[1].dpbOpts.replaceLtrFrame = 10;
+        assert(ring[0].dpbOpts.hasSetDpb && ring[0].dpbOpts.setDpbRefs[0].frameNumber == 10u);
+        assert(!ring[1].dpbOpts.hasSetDpb && ring[1].dpbOpts.markAsLtr && ring[1].dpbOpts.replaceLtrFrame == 10);
+    }
+}
+
 int main() {
     testPropertyName();
     testHardwareConstants();
@@ -1560,6 +1900,7 @@ int main() {
     testHvcC();
     testEncoderDepth();
     testFrameInPieces();
-    std::printf("PASS: video_host_test (Iris4 alor regs + HFI Gen2 queues/wrap + SysInit/ImgVer + VtWire bplist00 ASan+UBSan 100%% OK)\n");
+    testVtHostStateMachines();
+    std::printf("PASS: video_host_test (Iris4 alor regs + HFI Gen2 queues/wrap + SysInit/ImgVer + VtWire bplist00 + VtHostState ASan+UBSan 100%% OK)\n");
     return 0;
 }

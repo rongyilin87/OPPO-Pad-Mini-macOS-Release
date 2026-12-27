@@ -155,7 +155,7 @@ OSDefineMetaClassAndStructors(AppleVideoToolboxParavirtualizationUserClient, IOU
 bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t task, void *token, UInt32 type, OSDictionary *properties) {
     if (type != 0 || !super::initWithTask(task, token, type, properties)) return false;
     owner = task;
-    closing = false;
+    __atomic_store_n(&closing, false, __ATOMIC_RELAXED);
     lock = IOLockAlloc();
     sendLock = IOLockAlloc();
     return lock && sendLock;
@@ -163,16 +163,16 @@ bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t task, vo
 
 bool AppleVideoToolboxParavirtualizationUserClient::start(IOService *provider) {
     if (!super::start(provider)) return false;
-    vt_paravirt_opens = vt_paravirt_opens + 1;
+    __atomic_fetch_add(&vt_paravirt_opens, 1u, __ATOMIC_RELAXED);
     host = vt_host_client_open(this, sendToGuest, owner, proc_selfpid());
     return true;
 }
 
 IOReturn AppleVideoToolboxParavirtualizationUserClient::clientClose() {
-    vt_paravirt_closes = vt_paravirt_closes + 1;
+    __atomic_fetch_add(&vt_paravirt_closes, 1u, __ATOMIC_RELAXED);
     if (sendLock) {
         IOLockLock(sendLock);
-        closing = true;
+        __atomic_store_n(&closing, true, __ATOMIC_RELEASE);
         IOLockWakeup(sendLock, &queue, false);
         IOLockUnlock(sendLock);
     }
@@ -243,11 +243,14 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
 IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length, const uint64_t *surfaces, unsigned count,
                                                                uint64_t *status) {
     if (!send || length < HeaderBytes || length > capacity) {
-        vt_paravirt_refused = vt_paravirt_refused + 1;
+        __atomic_fetch_add(&vt_paravirt_refused, 1u, __ATOMIC_RELAXED);
         return kIOReturnBadArgument;
     }
     const uint8_t *bytes = static_cast<const uint8_t *>(send->getBytesNoCopy());
-    const uint32_t seq = vt_paravirt_messages;
+    uint32_t ids[MaxSurfaces] = {};
+    unsigned surfaceCount = 0;
+    for (unsigned i = 0; i < count && i < MaxSurfaces && surfaces[i]; ++i) ids[surfaceCount++] = uint32_t(surfaces[i]);
+    const uint32_t seq = __atomic_fetch_add(&vt_paravirt_messages, 1u, __ATOMIC_RELAXED);
     vt_paravirt_record &r = vt_paravirt_log[seq % LogEntries];
     r.seq = seq;
     r.pid = uint32_t(proc_selfpid());
@@ -256,15 +259,12 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
     r.flags = big32(bytes + 12);
     memcpy(r.uuid, bytes + 16, sizeof r.uuid);
     r.request = big64(bytes + 32);
-    r.surface_count = 0;
-    for (unsigned i = 0; i < count && i < MaxSurfaces && surfaces[i]; ++i) r.surfaces[r.surface_count++] = uint32_t(surfaces[i]);
+    r.surface_count = surfaceCount;
+    for (unsigned i = 0; i < MaxSurfaces; ++i) r.surfaces[i] = i < surfaceCount ? ids[i] : 0u;
     memset(r.payload, 0, sizeof r.payload);
     memcpy(r.payload, bytes + HeaderBytes, length - HeaderBytes < sizeof r.payload ? length - HeaderBytes : sizeof r.payload);
     captureMessage(bytes, uint32_t(length), 0);
-    vt_paravirt_messages = seq + 1;
-    uint32_t ids[MaxSurfaces];
-    for (unsigned i = 0; i < r.surface_count; ++i) ids[i] = r.surfaces[i];
-    if (host) vt_host_message(host, bytes, uint32_t(length), ids, r.surface_count);
+    if (host) vt_host_message(host, bytes, uint32_t(length), ids, surfaceCount);
     *status = 0;
     return kIOReturnSuccess;
 }
@@ -274,31 +274,32 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport,
     auto *self = static_cast<AppleVideoToolboxParavirtualizationUserClient *>(transport);
     captureMessage(bytes, size, 1);
     IOLockLock(self->sendLock);
-    bool sent = self->queue && !self->closing && self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
-    if (!sent && self->queue && !self->closing) {
+    bool sent = self->queue && !__atomic_load_n(&self->closing, __ATOMIC_ACQUIRE) &&
+                self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
+    if (!sent && self->queue && !__atomic_load_n(&self->closing, __ATOMIC_ACQUIRE)) {
         // Backpressure instead of silently dropping chunks of multi-piece Eemt messages when the
         // guest's dequeue loop lags behind a burst of large IDR frames. Woken immediately by
-        // selector 4 (queue drained) or clientClose(), and bounded at 200ms with 2ms polls so a
+        // selector 4 (queue drained) or clientClose(), and bounded at 500ms with 2ms polls so a
         // wedged guest can never deadlock the host.
         AbsoluteTime deadline;
-        clock_interval_to_deadline(200, kMillisecondScale, &deadline);
-        while (!sent && self->queue && !self->closing && mach_absolute_time() < deadline) {
+        clock_interval_to_deadline(500, kMillisecondScale, &deadline);
+        while (!sent && self->queue && !__atomic_load_n(&self->closing, __ATOMIC_ACQUIRE) && mach_absolute_time() < deadline) {
             AbsoluteTime step;
             clock_interval_to_deadline(2, kMillisecondScale, &step);
             IOLockSleepDeadline(self->sendLock, &self->queue, step, THREAD_UNINT);
-            if (!self->queue || self->closing) break;
+            if (!self->queue || __atomic_load_n(&self->closing, __ATOMIC_ACQUIRE)) break;
             sent = self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
         }
     }
     IOLockUnlock(self->sendLock);
-    if (sent) vt_paravirt_sent = vt_paravirt_sent + 1;
-    else vt_paravirt_dropped = vt_paravirt_dropped + 1;
+    if (sent) __atomic_fetch_add(&vt_paravirt_sent, 1u, __ATOMIC_RELAXED);
+    else __atomic_fetch_add(&vt_paravirt_dropped, 1u, __ATOMIC_RELAXED);
     return sent;
 }
 
 IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
                                                                        IOExternalMethodDispatch *, OSObject *, void *) {
-    if (selector < 8) vt_paravirt_selectors[selector] = vt_paravirt_selectors[selector] + 1;
+    if (selector < 8) __atomic_fetch_add(&vt_paravirt_selectors[selector], 1u, __ATOMIC_RELAXED);
     // Selector 4 ("queue drained") must never block behind selector 3's lock, or a selector-3
     // sendToGuest() waiting for queue space could deadlock against the guest's dequeue thread.
     if (selector == 4) {
@@ -309,9 +310,9 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t 
     }
     IOReturn result = kIOReturnUnsupported;
     IOLockLock(lock);
-    if (closing) {
+    if (__atomic_load_n(&closing, __ATOMIC_ACQUIRE)) {
         IOLockUnlock(lock);
-        vt_paravirt_late = vt_paravirt_late + 1;
+        __atomic_fetch_add(&vt_paravirt_late, 1u, __ATOMIC_RELAXED);
         return kIOReturnNotAttached;
     }
     switch (selector) {
@@ -322,7 +323,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t 
         break;
     case 1: case 2:
         if (a->structureInputSize != 16) { result = kIOReturnBadArgument; break; }
-        if (selector == 1) vt_paravirt_uuids = vt_paravirt_uuids + 1;
+        if (selector == 1) __atomic_fetch_add(&vt_paravirt_uuids, 1u, __ATOMIC_RELAXED);
         result = kIOReturnSuccess;
         break;
     case 3:
@@ -342,14 +343,14 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t 
 }
 
 IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t) {
-    vt_paravirt_notify_calls = vt_paravirt_notify_calls + 1;
+    __atomic_fetch_add(&vt_paravirt_notify_calls, 1u, __ATOMIC_RELAXED);
     vt_paravirt_notify_type = type;
     if (type != 0) { vt_paravirt_notify_result = kIOReturnBadArgument; return kIOReturnBadArgument; }
     IOLockLock(lock);
     IOReturn result = kIOReturnNotReady;
-    if (closing) {
+    if (__atomic_load_n(&closing, __ATOMIC_ACQUIRE)) {
         IOLockUnlock(lock);
-        vt_paravirt_late = vt_paravirt_late + 1;
+        __atomic_fetch_add(&vt_paravirt_late, 1u, __ATOMIC_RELAXED);
         vt_paravirt_notify_result = kIOReturnNotAttached;
         return kIOReturnNotAttached;
     }

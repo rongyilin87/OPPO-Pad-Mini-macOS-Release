@@ -26,6 +26,8 @@
 #include "QcomIrisDevice.h"
 #include "VtKeep.h"
 #include "qcom_iris/kernel/VtWire.h"
+#undef ALIGN
+#include <sys/sysctl.h>
 extern "C" {
 #include "ArmSmmu4KLive.h"
 #include "QcomIrisMmu.h"
@@ -54,6 +56,7 @@ extern volatile uint32_t vt_host_unknown, vt_host_last_unknown;
 extern volatile int32_t  vt_host_error_value;
 extern char              vt_host_trace[64][112];
 extern volatile uint32_t vt_host_trace_count;
+size_t vt_host_dump_active(char *buf, size_t cap);
 }
 
 using namespace opd2515_video;
@@ -998,19 +1001,34 @@ static void doVideoStatus() {
         gV.ready ? 1u : 0u, native_video_stats[0], gV.bank, fsr,
         static_cast<unsigned>(gV.core.state), gV.core.powered ? 1u : 0u, gV.core.suspended ? 1u : 0u,
         native_video_stats[3], native_video_stats[17], native_video_alloc[0], native_video_text);
-    if (vt_paravirt_late) sm8845_usbcon_printf("[video] vt: %u calls on a connection that was closed already\r\n", vt_paravirt_late);
+    if (__atomic_load_n(&vt_paravirt_late, __ATOMIC_RELAXED))
+        sm8845_usbcon_printf("[video] vt: %u calls on a connection that was closed already\r\n",
+                             __atomic_load_n(&vt_paravirt_late, __ATOMIC_RELAXED));
     sm8845_usbcon_printf(
         "[video] vt: stage=%u opens=%u msgs=%u sent=%u drop=%u | media: open=%u close=%u srcChg=%u lastAlone=%u "
         "inQ=%u outQ=%u outDone=%u errBuf=%u fail=%u(last=0x%x) | host: sess=%u in=%u out=%u drop=%u skip=%u err=%u(stg=%u val=%d) unk=%u(0x%x) rep=%u\r\n",
-        vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_sent, vt_paravirt_dropped,
+        vt_paravirt_stage, __atomic_load_n(&vt_paravirt_opens, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_paravirt_messages, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_paravirt_sent, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_paravirt_dropped, __ATOMIC_RELAXED),
         iris_media_stats[0], iris_media_stats[1], iris_media_stats[2], iris_media_stats[14],
         iris_media_stats[9], iris_media_stats[10], iris_media_stats[11], iris_media_stats[12],
         iris_media_stats[4], iris_media_stats[5],
-        vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_frames_dropped, vt_host_frames_skipped,
-        vt_host_errors, vt_host_error_stage, vt_host_error_value, vt_host_unknown, vt_host_last_unknown, vt_host_replies);
+        __atomic_load_n(&vt_host_sessions, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_host_frames_in, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_host_frames_out, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_host_frames_dropped, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_host_frames_skipped, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_host_errors, __ATOMIC_RELAXED),
+        vt_host_error_stage, vt_host_error_value,
+        __atomic_load_n(&vt_host_unknown, __ATOMIC_RELAXED),
+        vt_host_last_unknown,
+        __atomic_load_n(&vt_host_replies, __ATOMIC_RELAXED));
     sm8845_usbcon_printf("[video] vt frames: to a Main 10 encoder in 10 bits=%u widened=%u | to decode, refused as too large=%u\r\n",
-                         vt_host_ten_bit_frames, vt_host_widened_frames, vt_host_frames_too_large);
-    const uint32_t tc = vt_host_trace_count;
+                         __atomic_load_n(&vt_host_ten_bit_frames, __ATOMIC_RELAXED),
+                         __atomic_load_n(&vt_host_widened_frames, __ATOMIC_RELAXED),
+                         __atomic_load_n(&vt_host_frames_too_large, __ATOMIC_RELAXED));
+    const uint32_t tc = __atomic_load_n(&vt_host_trace_count, __ATOMIC_RELAXED);
     if (tc > 0 && (vt_host_errors > 0 || native_video_fw_errors > 0)) {
         const uint32_t start = tc > 4 ? tc - 4 : 0;
         for (uint32_t i = start; i < tc; ++i)
@@ -1231,12 +1249,85 @@ extern "C" void opd2515_video_get_hwmon(uint8_t *outReady, uint8_t *outPowered, 
     }
     if (outDecSessions) *outDecSessions = dec;
     if (outEncSessions) *outEncSessions = enc;
-    if (outFramesOut) *outFramesOut = vt_host_frames_out;
-    if (outErrors) *outErrors = vt_host_errors;
+    if (outFramesOut) *outFramesOut = __atomic_load_n(&vt_host_frames_out, __ATOMIC_RELAXED);
+    if (outErrors) *outErrors = __atomic_load_n(&vt_host_errors, __ATOMIC_RELAXED);
     if (outCbFsr) *outCbFsr = (gV.ready && gV.smmu.va) ? mmioRd32(gV.smmu.va, gV.cbOff + 0x58u) : 0xffffffffu;
 }
 
+__attribute__((noinline))
+static int opd2515_vt_diag_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    constexpr size_t kBufSz = 4096;
+    char *buf = static_cast<char *>(IOMallocData(kBufSz));
+    if (!buf) return ENOMEM;
+    size_t off = 0;
+    auto add = [&](size_t written) {
+        if (written > 0 && off < kBufSz) {
+            off += (written < kBufSz - off) ? written : (kBufSz - off - 1);
+        }
+    };
+    const uint32_t fsr = (gV.ready && gV.smmu.va) ? mmioRd32(gV.smmu.va, gV.cbOff + 0x58u) : 0u;
+    int n = snprintf(buf + off, kBufSz - off,
+        "ready=%u core=%u pow=%u susp=%u fsr=0x%x irqs=%d | vt: stage=%u opens=%u msgs=%u sent=%u drop=%u late=%u | ",
+        gV.ready ? 1u : 0u, static_cast<unsigned>(gV.core.state), gV.core.powered ? 1u : 0u,
+        gV.core.suspended ? 1u : 0u, fsr, native_video_stats[3],
+        vt_paravirt_stage, __atomic_load_n(&vt_paravirt_opens, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_paravirt_messages, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_paravirt_sent, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_paravirt_dropped, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_paravirt_late, __ATOMIC_RELAXED));
+    if (n > 0) add(static_cast<size_t>(n));
+    n = snprintf(buf + off, kBufSz - off,
+        "media: open=%u close=%u srcChg=%u lastAlone=%u inQ=%u outQ=%u outDone=%u errBuf=%u fail=%u(0x%x) | ",
+        iris_media_stats[0], iris_media_stats[1], iris_media_stats[2], iris_media_stats[14],
+        iris_media_stats[9], iris_media_stats[10], iris_media_stats[11], iris_media_stats[12],
+        iris_media_stats[4], iris_media_stats[5]);
+    if (n > 0) add(static_cast<size_t>(n));
+    n = snprintf(buf + off, kBufSz - off,
+        "host: sess=%u in=%u out=%u drop=%u skip=%u ten10=%u wide=%u toolarge=%u err=%u(stg=%u val=%d) unk=%u(0x%x) rep=%u\n",
+        __atomic_load_n(&vt_host_sessions, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_host_frames_in, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_host_frames_out, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_host_frames_dropped, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_host_frames_skipped, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_host_ten_bit_frames, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_host_widened_frames, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_host_frames_too_large, __ATOMIC_RELAXED),
+        __atomic_load_n(&vt_host_errors, __ATOMIC_RELAXED),
+        vt_host_error_stage, vt_host_error_value,
+        __atomic_load_n(&vt_host_unknown, __ATOMIC_RELAXED),
+        vt_host_last_unknown,
+        __atomic_load_n(&vt_host_replies, __ATOMIC_RELAXED));
+    if (n > 0) add(static_cast<size_t>(n));
+    if (off + 128 < kBufSz) {
+        off += vt_host_dump_active(buf + off, kBufSz - off);
+    }
+    const uint32_t tc = __atomic_load_n(&vt_host_trace_count, __ATOMIC_RELAXED);
+    const uint32_t start = tc > 28 ? tc - 28 : 0;
+    for (uint32_t i = start; i < tc && off + 16 < kBufSz; ++i) {
+        n = snprintf(buf + off, kBufSz - off, "trace[%u]: %s\n", i, vt_host_trace[i % 64]);
+        if (n > 0) add(static_cast<size_t>(n));
+    }
+    for (uint32_t i = 0; i < native_video_fw_errors && i < 6 && off + 16 < kBufSz; ++i) {
+        n = snprintf(buf + off, kBufSz - off, "fwerr[%u]: %s\n", i, native_video_fw_error[i]);
+        if (n > 0) add(static_cast<size_t>(n));
+    }
+    const int err = SYSCTL_OUT(req, buf, off + 1);
+    IOFreeData(buf, kBufSz);
+    return err;
+}
+
+static struct sysctl_oid opd2515_vt_diag_oid;
+
 extern "C" void opd2515_video_init(void) {
+    opd2515_vt_diag_oid.oid_parent = &sysctl__kern_children;
+    opd2515_vt_diag_oid.oid_number = OID_AUTO;
+    opd2515_vt_diag_oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    opd2515_vt_diag_oid.oid_name = "opd2515_vt_diag";
+    opd2515_vt_diag_oid.oid_handler = opd2515_vt_diag_sysctl;
+    opd2515_vt_diag_oid.oid_fmt = "A";
+    opd2515_vt_diag_oid.oid_descr = "OPD2515 Iris4 VideoToolbox live diagnostics";
+    opd2515_vt_diag_oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&opd2515_vt_diag_oid);
     ensureArmIoVmappleCompatible();
     sm8845_usbcon_register_cmd(parseVideoCmd);
     thread_t th = nullptr;
